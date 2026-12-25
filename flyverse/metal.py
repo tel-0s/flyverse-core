@@ -1237,6 +1237,206 @@ kernel void extract_r16_contrast(device const float* contrast [[buffer(0)]], dev
     if (tid >= n_col) return;
     out[tid] = contrast[tid * 5u];
 }
+
+// ------------------------------------------------------------------ Conductance-based shunting LIF + split monoamines
+
+kernel void decay_shunt_all(device float* g_e [[buffer(0)]], device float* g_i [[buffer(1)]],
+                            device float* g_mono [[buffer(2)]], constant float& a_s [[buffer(3)]],
+                            constant float& a_da [[buffer(4)]], constant float& a_oa [[buffer(5)]],
+                            constant float& a_ht [[buffer(6)]], constant uint& n_act [[buffer(7)]],
+                            constant uint& do_mono [[buffer(8)]], uint tid [[thread_position_in_grid]]) {
+    if (tid >= n_act) return;
+    float ge = g_e[tid]; if (ge != 0.0f) g_e[tid] = ge * a_s;
+    float gi = g_i[tid]; if (gi != 0.0f) g_i[tid] = gi * a_s;
+    if (do_mono) {
+        float gd = g_mono[tid]; if (gd != 0.0f) g_mono[tid] = gd * a_da;
+        float go = g_mono[n_act + tid]; if (go != 0.0f) g_mono[n_act + tid] = go * a_oa;
+        float gh = g_mono[2u * n_act + tid]; if (gh != 0.0f) g_mono[2u * n_act + tid] = gh * a_ht;
+    }
+}
+
+kernel void scatter_from_list_ei(device const int* out_ptr [[buffer(0)]],
+                                 device const int* out_post [[buffer(1)]],
+                                 device const float* out_w [[buffer(2)]],
+                                 device const uint* spk_cnt [[buffer(3)]],
+                                 device const int* spk_idx [[buffer(4)]],
+                                 device const float* spk_val [[buffer(5)]],
+                                 device atomic_float* g_e [[buffer(6)]],
+                                 device atomic_float* g_i [[buffer(7)]],
+                                 device const int* m_ptr [[buffer(8)]],
+                                 device const int* m_post [[buffer(9)]],
+                                 device const float* m_w [[buffer(10)]],
+                                 device const char* m_ch [[buffer(11)]],
+                                 device atomic_float* g_mono [[buffer(12)]],
+                                 constant float& inv_df_e [[buffer(13)]],
+                                 constant float& inv_df_i [[buffer(14)]],
+                                 constant uint& n_act [[buffer(15)]],
+                                 constant uint& do_mono [[buffer(16)]],
+                                 constant uint& total_simds [[buffer(17)]],
+                                 uint tid [[thread_position_in_grid]],
+                                 uint lane [[thread_index_in_simdgroup]]) {
+    uint cnt = spk_cnt[0];
+    for (uint s = tid >> 5; s < cnt; s += total_simds) {
+        int pre = spk_idx[s];
+        float sx = spk_val[s];
+        int end = out_ptr[pre + 1];
+        for (int j = out_ptr[pre] + (int)lane; j < end; j += 32) {
+            float w = out_w[j];
+            if (w > 0.0f) {
+                atomic_fetch_add_explicit(&g_e[out_post[j]], (w * inv_df_e) * sx, memory_order_relaxed);
+            } else {
+                atomic_fetch_add_explicit(&g_i[out_post[j]], ((-w) * inv_df_i) * sx, memory_order_relaxed);
+            }
+        }
+        if (do_mono) {
+            int m_start = m_ptr[pre];
+            int m_end = m_ptr[pre + 1];
+            for (int j = m_start + (int)lane; j < m_end; j += 32) {
+                atomic_fetch_add_explicit(&g_mono[(uint)m_ch[j] * n_act + (uint)m_post[j]],
+                                          m_w[j] * sx, memory_order_relaxed);
+            }
+        }
+    }
+}
+
+static inline uint pcg_hash32(uint x) {
+    uint st = x * 747796405u + 2891336453u;
+    uint w = ((st >> ((st >> 28u) + 4u)) ^ st) * 277803737u;
+    return (w >> 22u) ^ w;
+}
+
+// Stateless zero-mean unit-variance triangular fluctuation in [-sqrt(6), +sqrt(6)], matched bit-for-bit on Torch.
+static inline float shunt_noise_unit(uint gid_n, uint step_id, uint seed) {
+    uint h1 = pcg_hash32(gid_n ^ (step_id * 1664525u + seed * 1013904223u));
+    uint h2 = pcg_hash32(h1 ^ 0x9e3779b9u);
+    float u1 = (float)(h1 >> 8) * (1.0f / 16777216.0f);
+    float u2 = (float)(h2 >> 8) * (1.0f / 16777216.0f);
+    return (u1 + u2 - 1.0f) * 2.44948974f;
+}
+
+// P: [0:v_rest, 1:v_reset, 2:v_th, 3:dt/tau_m, 4:dt, 5:t_ref, 6:adapt_jump, 7:a_ad,
+//     8:a_std, 9:a_r, 10:rate_gain, 11:a_s, 12:e_exc, 13:e_inh, 14:bg_drive, 15:bg_noise_mv,
+//     16:a_da, 17:a_oa, 18:a_ht, 19:oa_gain_scale, 20:mono_clip_mv]
+kernel void lif_compact_shunt(device float* v [[buffer(0)]], device float* g_e [[buffer(1)]],
+                              device float* g_i [[buffer(2)]], device float* g_mono [[buffer(3)]],
+                              device float* g_eff [[buffer(4)]], device const float* drive [[buffer(5)]],
+                              device float* adapt [[buffer(6)]], device float* refrac [[buffer(7)]],
+                              device const float* poisson_p [[buffer(8)]], device const float* rnd [[buffer(9)]],
+                              device float* res [[buffer(10)]], device const float* std_u [[buffer(11)]],
+                              device float* rate [[buffer(12)]], device float* counts [[buffer(13)]],
+                              device const int* active_ids [[buffer(14)]], device float* spikes_c [[buffer(15)]],
+                              device float* out_buf [[buffer(16)]], device const float* P [[buffer(17)]],
+                              device atomic_uint* spk_cnt [[buffer(18)]], device int* spk_idx [[buffer(19)]],
+                              device float* spk_val [[buffer(20)]], device uint* clear_cnt [[buffer(21)]],
+                              device const float* bg_mask [[buffer(22)]],
+                              constant uint& n_act [[buffer(23)]], constant uint& flags [[buffer(24)]],
+                              constant uint& step_id [[buffer(25)]], constant uint& noise_seed [[buffer(26)]],
+                              uint tid [[thread_position_in_grid]]) {
+    if (tid == 0u) clear_cnt[0] = 0u;
+    if (tid >= n_act) return;
+    uint gid_n = (uint)active_ids[tid];
+    float ge = g_e[tid]; float gi = g_i[tid];
+    if (flags & 16u) {
+        if (ge != 0.0f) g_e[tid] = ge * P[11];
+        if (gi != 0.0f) g_i[tid] = gi * P[11];
+    }
+    float g_da = g_mono[tid];
+    float g_oa = g_mono[n_act + tid];
+    float g_ht = g_mono[2u * n_act + tid];
+    if (flags & 16u) {
+        if (g_da != 0.0f) g_mono[tid] = g_da * P[16];
+        if (g_oa != 0.0f) g_mono[n_act + tid] = g_oa * P[17];
+        if (g_ht != 0.0f) g_mono[2u * n_act + tid] = g_ht * P[18];
+    }
+    float oa_mult = clamp(1.0f + g_oa * P[19], 0.25f, 2.5f);
+    float ge_eff = ge * oa_mult;
+    float mono_mv = clamp(g_da + g_ht, -P[20], P[20]);
+    float ad = adapt[tid];
+    float g_tot = 1.0f + ge_eff + gi;
+    float bm = bg_mask[tid];
+    float v_noise = (P[15] > 0.0f && bm != 0.0f) ? (P[15] * shunt_noise_unit(gid_n, step_id, noise_seed)) : 0.0f;
+    float bg = bm * P[14] + v_noise;
+    float v_inf = (P[0] + ge_eff * P[12] + gi * P[13] + drive[tid] - ad + bg + mono_mv) / g_tot;
+    float vo = v[tid];
+    float vv = v_inf + (vo - v_inf) * exp(-P[3] * g_tot);
+    float rf = refrac[tid];
+    if (rf > 0.0f) {
+        vv = P[1];
+        rf = max(rf - P[4], 0.0f);
+        refrac[tid] = rf;
+    }
+    float s = (vv >= P[2] ? 1.0f : 0.0f);
+    if (flags & 1u) {
+        float pp = poisson_p[tid];
+        if (pp > 0.0f && rnd[gid_n] < pp) s = 1.0f;
+    }
+    bool fired = s > 0.0f;
+    if (fired) { vv = P[1]; refrac[tid] = P[5]; }
+    if (vv != vo) v[tid] = vv;
+    if (flags & 64u) {
+        g_eff[tid] = ge_eff * (P[12] - vo) + gi * (P[13] - vo);
+        spikes_c[tid] = s;
+    }
+    if (flags & 8u) {
+        if (ad != 0.0f || fired) adapt[tid] = ad * P[7] + s * P[6];
+    }
+    float out_v = s;
+    if (flags & 2u) {
+        float r = res[tid];
+        if (fired) {
+            out_v = r;
+            r = r * (1.0f - std_u[tid]);
+            res[tid] = 1.0f - (1.0f - r) * P[8];
+        } else if (r != 1.0f) {
+            res[tid] = 1.0f - (1.0f - r) * P[8];
+        }
+    }
+    if (flags & 128u) out_buf[gid_n] = out_v;
+    if (fired && (flags & 4u)) counts[tid] += s;
+    float rt = rate[tid];
+    if (rt != 0.0f || fired) rate[tid] = rt * P[9] + s * P[10];
+    if (out_v != 0.0f) {
+        uint pos = atomic_fetch_add_explicit(spk_cnt, 1u, memory_order_relaxed);
+        spk_idx[pos] = (int)tid;
+        spk_val[pos] = out_v;
+    }
+}
+
+kernel void gather_shunt_state(device const int* active_ids [[buffer(0)]],
+                               device const float* g_exc [[buffer(1)]], device const float* g_inh [[buffer(2)]],
+                               device const float* g_slow_cls [[buffer(3)]],
+                               device float* ge_c [[buffer(4)]], device float* gi_c [[buffer(5)]],
+                               device float* gm_c [[buffer(6)]],
+                               constant int& idx_da [[buffer(7)]], constant int& idx_oa [[buffer(8)]],
+                               constant int& idx_ht [[buffer(9)]], constant uint& N [[buffer(10)]],
+                               constant uint& n_act [[buffer(11)]], uint tid [[thread_position_in_grid]]) {
+    if (tid >= n_act) return;
+    uint i = (uint)active_ids[tid];
+    ge_c[tid] = g_exc[i];
+    gi_c[tid] = g_inh[i];
+    gm_c[tid] = (idx_da >= 0) ? g_slow_cls[(uint)idx_da * N + i] : 0.0f;
+    gm_c[n_act + tid] = (idx_oa >= 0) ? g_slow_cls[(uint)idx_oa * N + i] : 0.0f;
+    gm_c[2u * n_act + tid] = (idx_ht >= 0) ? g_slow_cls[(uint)idx_ht * N + i] : 0.0f;
+}
+
+kernel void scatter_shunt_state(device const int* active_ids [[buffer(0)]],
+                                device const float* ge_c [[buffer(1)]], device const float* gi_c [[buffer(2)]],
+                                device const float* gm_c [[buffer(3)]],
+                                device float* g_exc [[buffer(4)]], device float* g_inh [[buffer(5)]],
+                                device float* g_slow_cls [[buffer(6)]], device float* g_slow [[buffer(7)]],
+                                constant int& idx_da [[buffer(8)]], constant int& idx_oa [[buffer(9)]],
+                                constant int& idx_ht [[buffer(10)]], constant uint& N [[buffer(11)]],
+                                constant uint& n_act [[buffer(12)]], uint tid [[thread_position_in_grid]]) {
+    if (tid >= n_act) return;
+    uint i = (uint)active_ids[tid];
+    g_exc[i] = ge_c[tid];
+    g_inh[i] = gi_c[tid];
+    float s = 0.0f;
+    if (idx_da >= 0) { float v = gm_c[tid]; g_slow_cls[(uint)idx_da * N + i] = v; s += v; }
+    if (idx_oa >= 0) { float v = gm_c[n_act + tid]; g_slow_cls[(uint)idx_oa * N + i] = v; s += v; }
+    if (idx_ht >= 0) { float v = gm_c[2u * n_act + tid]; g_slow_cls[(uint)idx_ht * N + i] = v; s += v; }
+    g_slow[i] = s;
+}
 """
 
 _LIB = None
@@ -1837,6 +2037,63 @@ def scatter_brain_state(active_ids, vc, gc, adc, rfc, rsc, rtc, spkc, cntc,
         lib().scatter_brain_state(_c(active_ids, torch.int32), _c(vc), _c(gc), _c(adc), _c(rfc), _c(rsc), _c(rtc),
                                   _c(spkc), _c(cntc), _c(v), _c(g), _c(ad), _c(rf), _c(rs), _c(rt), _c(spk), _c(cnt),
                                   n_act, int(write_cnt), threads=n_act, group_size=GROUP)
+
+
+def decay_shunt_all(g_e, g_i, g_mono, a_s: float, a_da: float, a_oa: float, a_ht: float, do_mono: bool) -> None:
+    n_act = g_e.numel()
+    if n_act:
+        lib().decay_shunt_all(_c(g_e), _c(g_i), _c(g_mono), float(a_s), float(a_da), float(a_oa), float(a_ht),
+                              n_act, int(do_mono), threads=n_act, group_size=GROUP)
+
+
+def scatter_from_list_ei(out_ptr, out_post, out_w, spk_cnt, spk_idx, spk_val, g_e, g_i,
+                         m_ptr, m_post, m_w, m_ch, g_mono, inv_df_e: float, inv_df_i: float,
+                         n_act: int, do_mono: bool, total_simds: int = 64) -> None:
+    if out_post.numel() or (do_mono and m_post.numel()):
+        mp = _c(m_post, torch.int32) if m_post.numel() else _c(out_ptr, torch.int32)
+        mw = _c(m_w) if m_w.numel() else _c(g_e)
+        mc = _c(m_ch, torch.int8) if m_ch.numel() else _c(m_ch, torch.int8)
+        op = _c(out_post, torch.int32) if out_post.numel() else _c(out_ptr, torch.int32)
+        ow = _c(out_w) if out_w.numel() else _c(g_e)
+        lib().scatter_from_list_ei(_c(out_ptr, torch.int32), op, ow,
+                                   _c(spk_cnt, torch.int32), _c(spk_idx, torch.int32), _c(spk_val),
+                                   _c(g_e), _c(g_i), _c(m_ptr, torch.int32), mp, mw, mc, _c(g_mono),
+                                   float(inv_df_e), float(inv_df_i), int(n_act), int(do_mono), int(total_simds),
+                                   threads=int(total_simds) * 32, group_size=GROUP)
+
+
+def lif_compact_shunt(vc, g_e, g_i, g_mono, g_eff, dc, adc, rfc, ppc, rnd, rsc, suc, rtc, cnc,
+                      active_ids, spikes_c, out_buf, P, spk_cnt, spk_idx, spk_val, clear_cnt, bg_mask,
+                      flags: int, step_id: int, noise_seed: int) -> None:
+    n_act = active_ids.numel()
+    if n_act:
+        lib().lif_compact_shunt(_c(vc), _c(g_e), _c(g_i), _c(g_mono), _c(g_eff), _c(dc), _c(adc), _c(rfc),
+                                _c(ppc), _c(rnd), _c(rsc), _c(suc), _c(rtc), _c(cnc), _c(active_ids, torch.int32),
+                                _c(spikes_c), _c(out_buf), _c(P), _c(spk_cnt, torch.int32),
+                                _c(spk_idx, torch.int32), _c(spk_val), _c(clear_cnt, torch.int32), _c(bg_mask),
+                                n_act, int(flags), int(step_id) & 0xFFFFFFFF, int(noise_seed) & 0xFFFFFFFF,
+                                threads=n_act, group_size=GROUP)
+
+
+def gather_shunt_state(active_ids, g_exc, g_inh, g_slow_cls, ge_c, gi_c, gm_c,
+                       idx_da: int, idx_oa: int, idx_ht: int, N: int) -> None:
+    n_act = active_ids.numel()
+    if n_act:
+        cls_buf = _c(g_slow_cls) if g_slow_cls.numel() else _c(g_exc)
+        lib().gather_shunt_state(_c(active_ids, torch.int32), _c(g_exc), _c(g_inh), cls_buf,
+                                 _c(ge_c), _c(gi_c), _c(gm_c), int(idx_da), int(idx_oa), int(idx_ht),
+                                 int(N), n_act, threads=n_act, group_size=GROUP)
+
+
+def scatter_shunt_state(active_ids, ge_c, gi_c, gm_c, g_exc, g_inh, g_slow_cls, g_slow,
+                        idx_da: int, idx_oa: int, idx_ht: int, N: int) -> None:
+    n_act = active_ids.numel()
+    if n_act:
+        cls_buf = _c(g_slow_cls) if g_slow_cls.numel() else _c(g_exc)
+        lib().scatter_shunt_state(_c(active_ids, torch.int32), _c(ge_c), _c(gi_c), _c(gm_c),
+                                  _c(g_exc), _c(g_inh), cls_buf, _c(g_slow),
+                                  int(idx_da), int(idx_oa), int(idx_ht), int(N), n_act,
+                                  threads=n_act, group_size=GROUP)
 
 
 def abs_mean(x: torch.Tensor, out: torch.Tensor | None = None) -> torch.Tensor:

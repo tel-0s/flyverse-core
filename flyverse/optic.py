@@ -228,7 +228,7 @@ def _retinotopic_morton_perm(c: Connectome, rate_idx: np.ndarray, M_rr: sp.csr_m
 
 
 def _try_sell_int(M: sp.csr_matrix, row_scale: np.ndarray, device, cls):
-    """Build lossless MetalSELL16 / MetalSELL24 when M[i, j] == row_scale[i] * small_int exactly; else None."""
+    """Build lossless MetalSELL16 / MetalSELL24 when M[i, j] == row_scale[i] * small_int (or half-int) exactly."""
     if M.shape[1] > 131072 or M.nnz < 50_000:
         return None
     rs = np.asarray(row_scale, dtype=np.float32)
@@ -236,16 +236,19 @@ def _try_sell_int(M: sp.csr_matrix, row_scale: np.ndarray, device, cls):
         return None
     nnz_row = np.diff(M.indptr)
     rid = np.repeat(np.arange(M.shape[0], dtype=np.int32), nnz_row)
-    est = M.data / rs[rid]
-    c_int = np.rint(est)
-    if float(np.abs(c_int).max()) > 4096.0 or float(np.abs(est - c_int).max()) > 5e-4:
-        return None
-    if float(np.abs(c_int.astype(np.float32) * rs[rid] - M.data).max()) > 2e-6:
-        return None
-    M_int = sp.csr_matrix((c_int.astype(np.float32), M.indices, M.indptr), shape=M.shape)
-    M_int._has_sorted_indices = M.has_sorted_indices
-    M_int._has_canonical_format = M.has_canonical_format
-    return cls(M_int, rs, device)
+    # Try exact integer factoring first (raw / receptor_model='sign'), then half-integer factoring
+    # (receptor_model='sign+gain'/'full' with 0.5 / 1.0 / 1.5 gain classes).
+    for div in (1.0, 2.0):
+        rs_try = rs if div == 1.0 else (rs * np.float32(1.0 / div))
+        est = M.data / rs_try[rid]
+        c_int = np.rint(est)
+        if float(np.abs(c_int).max()) <= 16384.0 and float(np.abs(est - c_int).max()) <= 5e-4:
+            if float(np.abs(c_int.astype(np.float32) * rs_try[rid] - M.data).max()) <= 2e-6:
+                M_int = sp.csr_matrix((c_int.astype(np.float32), M.indices, M.indptr), shape=M.shape)
+                M_int._has_sorted_indices = M.has_sorted_indices
+                M_int._has_canonical_format = M.has_canonical_format
+                return cls(M_int, rs_try, device)
+    return None
 
 
 def _try_sell24(M: sp.csr_matrix, row_scale: np.ndarray, device):
@@ -425,10 +428,14 @@ class OpticLobe:
         if self.slow is not None:
             if receptor.count is None:
                 raise ValueError("the optic lobe's slow term needs receptor_signs(..., with_counts=True)")
+            from .connectome import MONOAMINE_CLASSES
             denom = c.neurons.in_syn_l2.to_numpy() if self.p.norm == "l2" else tot
+            W_base = c.W.tocsr()
+            pre_nt = (c.neurons.nt.fillna("unknown").to_numpy()[W_base.indices]
+                      if any(cls in MONOAMINE_CLASSES for cls in self.slow_classes) else None)
             for cls in self.slow_classes:
-                S = c.W.tocsr().copy()
-                S.data = receptor.count * receptor.slow_factor(receptor_gain, slow_class=cls)
+                S = W_base.copy()
+                S.data = receptor.count * receptor.slow_factor(receptor_gain, slow_class=cls, pre_nt=pre_nt)
                 S.eliminate_zeros()
                 Sn = (sp.diags(1.0 / np.maximum(denom, 1.0)) @ S).tocsr()
                 rs = Sn[self.rate_idx][:, self.spk_idx].tocsr(); rr = Sn[self.rate_idx][:, self.rate_idx].tocsr()

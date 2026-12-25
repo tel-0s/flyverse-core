@@ -159,6 +159,45 @@ class LIFParams:
     # rate model normalises its own weights by in_syn and is NOT touched. w_syn stays the single global scale.
     w_syn_by_nt: dict | None = None
     surrogate_grad: bool = False            # experimental Torch-only gradients through short windows
+    # ---- conductance-based shunting LIF + central-brain resting excitability + split monoamine modulation (opt-in)
+    # Off by default (LIFParams() stays raw and bit-identical). Use LIFParams.biophysical() for the calibrated 2026
+    # preset: excitatory (e_exc_mv = 0) and inhibitory (e_inh_mv = -60) conductances divide the membrane time constant
+    # and driving force (preventing seizures without suppressing low-rate circuits), central-brain resting fluctuations
+    # sustain intrinsic hub activity (Li et al., bioRxiv Aug 2026), and split DA / OA / 5-HT slow neuromodulation lets
+    # octopamine modulate excitatory conductance gain ONLY without inverting inhibition (Plitt et al. 2026; Azatian et al. 2026).
+    conductance_based: bool = False
+    e_exc_mv: float = 0.0                   # excitatory reversal potential (mV)
+    e_inh_mv: float = -60.0                 # inhibitory (GABA_A / GluCl) reversal potential (mV)
+    inh_df_mv: float = 14.5                 # inhibitory driving-force normalisation (mV)
+    bg_drive_mv: float = 0.0                # tonic resting excitability drive (mV)
+    bg_noise_mv: float = 0.0                # stateless subthreshold membrane fluctuation SD (mV/step)
+    bg_scope: str = "all"                   # "all" | "central" (cb_intrinsic / DN / AN / visual_centrifugal core)
+    oa_gain_scale: float = 0.15             # octopamine excitatory-conductance gain factor (conductance_based only)
+    mono_clip_mv: float = 4.0               # symmetric physiological cap on DA + 5-HT slow neuromodulatory bias (mV)
+
+    @classmethod
+    def biophysical(cls, **overrides) -> "LIFParams":
+        """Opt-in 2026 biophysical preset: conductance-based shunting LIF, central-brain resting excitability,
+        and split DA/OA/5-HT slow neuromodulation (keeping the adopted unit-gain fast 'sign'/'abs' synapse
+        calibration). Runs natively on Apple Silicon Metal; LIFParams() stays raw."""
+        kw = dict(
+            conductance_based=True,
+            e_exc_mv=0.0,
+            e_inh_mv=-60.0,
+            inh_df_mv=14.5,
+            adapt_jump=1.4,
+            bg_drive_mv=2.6,
+            bg_noise_mv=3.8,
+            bg_scope="central",
+            receptor_model="full",
+            receptor_gain={"none": 1.0, "low": 1.0, "mid": 1.0, "high": 1.0},
+            slow_gain_by_class={"dopamine": 0.007, "octopamine": 0.008, "serotonin": 0.007},
+            slow_tau_by_class={"dopamine": 300.0, "octopamine": 400.0, "serotonin": 300.0},
+            oa_gain_scale=0.15,
+            mono_clip_mv=4.0,
+        )
+        kw.update(overrides)
+        return cls(**kw)
 
 
 # Gain-class factors of the receptor model ("sign+gain" / "full"): the table's classes are per-source expression
@@ -172,7 +211,31 @@ SLOW_MODES = ("additive", "gain", "threshold")
 # entries come from LIFParams.slow_gain / slow_tau_ms.
 DEFAULT_SLOW_GAIN_BY_CLASS = {"metabotropic_classical": 0.0, "monoamine": None}
 DEFAULT_SLOW_TAU_BY_CLASS = {"metabotropic_classical": 100.0, "monoamine": None}
+DEFAULT_MONOAMINE_TAU_BY_CLASS = {"dopamine": 300.0, "octopamine": 400.0, "serotonin": 300.0}
+CENTRAL_BG_SUPERCLASSES = ("cb_intrinsic", "descending_neuron", "ascending_neuron", "visual_centrifugal")
 SLOW_THRESHOLD_MAX_FRAC = 0.9             # "threshold" mode: the threshold never drops below v_rest + 0.1 (v_th - v_rest)
+
+
+def _pcg_hash32_np(x: np.ndarray) -> np.ndarray:
+    with np.errstate(over="ignore"):
+        st = x * np.uint32(747796405) + np.uint32(2891336453)
+        w = ((st >> ((st >> np.uint32(28)) + np.uint32(4))) ^ st) * np.uint32(277803737)
+        return (w >> np.uint32(22)) ^ w
+
+
+def _shunt_noise_np(n: int, batch: int, step_id: int, seed: int) -> np.ndarray:
+    """Stateless zero-mean unit-variance triangular fluctuation matching Metal `shunt_noise_unit` bit-for-bit."""
+    gid = np.arange(n, dtype=np.uint32)[None, :]
+    if batch > 1:
+        b = np.arange(batch, dtype=np.uint32)[:, None] * np.uint32(2654435761)
+        gid = gid ^ b
+    with np.errstate(over="ignore"):
+        mix = np.uint32(step_id) * np.uint32(1664525) + np.uint32(seed) * np.uint32(1013904223)
+    h1 = _pcg_hash32_np(gid ^ mix)
+    h2 = _pcg_hash32_np(h1 ^ np.uint32(0x9e3779b9))
+    u1 = (h1 >> np.uint32(8)).astype(np.float32) * np.float32(1.0 / 16777216.0)
+    u2 = (h2 >> np.uint32(8)).astype(np.float32) * np.float32(1.0 / 16777216.0)
+    return (u1 + u2 - np.float32(1.0)) * np.float32(2.44948974)
 
 
 @dataclass
@@ -193,14 +256,22 @@ class SlowSpec:
 
 
 def _slow_gains(p: LIFParams) -> dict:
+    from .connectome import MONOAMINE_CLASSES
     g = dict(DEFAULT_SLOW_GAIN_BY_CLASS); g["monoamine"] = float(p.slow_gain)
     if p.slow_gain_by_class:
+        if any(k in MONOAMINE_CLASSES for k in p.slow_gain_by_class) and "monoamine" not in p.slow_gain_by_class:
+            g["monoamine"] = 0.0
         g.update({k: float(v) for k, v in p.slow_gain_by_class.items()})
     return g
 
 
 def _slow_taus(p: LIFParams) -> dict:
+    from .connectome import MONOAMINE_CLASSES
     t = dict(DEFAULT_SLOW_TAU_BY_CLASS); t["monoamine"] = float(p.slow_tau_ms)
+    split_keys = set(p.slow_gain_by_class or ()) | set(p.slow_tau_by_class or ())
+    for k in MONOAMINE_CLASSES:
+        if k in split_keys:
+            t[k] = DEFAULT_MONOAMINE_TAU_BY_CLASS[k]
     if p.slow_tau_by_class:
         t.update({k: float(v) for k, v in p.slow_tau_by_class.items()})
     return t
@@ -210,14 +281,14 @@ def _slow_spec(p: LIFParams) -> SlowSpec | None:
     """None unless receptor_model == 'full' AND some class has a non-zero scale (then the term costs nothing)."""
     if p.receptor_model != "full":
         return None
-    from .connectome import SLOW_CLASSES
+    from .connectome import SLOW_CLASSES, MONOAMINE_CLASSES
     if p.slow_mode not in SLOW_MODES:
         raise ValueError(f"slow_mode must be one of {SLOW_MODES}")
     gains, taus = _slow_gains(p), _slow_taus(p)
-    bad = set(gains) | set(taus)
-    bad -= set(SLOW_CLASSES[1:])
+    valid = set(SLOW_CLASSES[1:]) | set(MONOAMINE_CLASSES)
+    bad = (set(gains) | set(taus)) - valid
     if bad:
-        raise ValueError(f"unknown slow classes {sorted(bad)}; use {SLOW_CLASSES[1:]}")
+        raise ValueError(f"unknown slow classes {sorted(bad)}; use {list(SLOW_CLASSES[1:]) + list(MONOAMINE_CLASSES)}")
     for k, tau in taus.items():
         if not (math.isfinite(tau) and tau > 0):
             raise ValueError(f"slow tau of class {k!r} must be positive and finite")
@@ -373,13 +444,40 @@ def _slow_weights(c: Connectome, p: LIFParams, receptor: ReceptorSigns, spec: Sl
     applied by Brain."""
     if receptor.count is None:
         raise ValueError("the slow term needs receptor_signs(..., with_counts=True)")
+    from .connectome import GAIN_CLASSES, SLOW_CLASSES, MONOAMINE_CLASSES
+    W_base = c.W.tocsr()
+    # Filter to non-zero slow entries first (~0.8% of W) to avoid copying 25M entries per class.
+    nz = np.flatnonzero(receptor.slow_sign != 0)
+    if not len(nz):
+        return {cls: sp.csr_matrix(W_base.shape, dtype=np.float32) for cls in spec.classes}
+    rows_nz = np.searchsorted(W_base.indptr[1:], nz, side="right").astype(np.int32)
+    cols_nz = W_base.indices[nz].astype(np.int32, copy=False)
+    gain = _receptor_gain(p)
+    base_f = receptor.slow_sign[nz].astype(np.float32)
+    if gain:
+        g_lut = np.array([float(gain.get(k, 1.0)) for k in GAIN_CLASSES], dtype=np.float32)
+        base_f = base_f * g_lut[receptor.slow_gain[nz]]
+    base_v = receptor.count[nz].astype(np.float32) * base_f
+    if p.conn_cap > 0:
+        base_v = np.sign(base_v) * np.minimum(np.abs(base_v), np.float32(p.conn_cap))
+    sc_nz = receptor.slow_class[nz]
+    mono_code = SLOW_CLASSES.index("monoamine")
+    need_nt = any(cls in MONOAMINE_CLASSES for cls in spec.classes)
+    pre_nt_nz = (c.neurons.nt.fillna("unknown").to_numpy()[cols_nz]
+                 if need_nt and "nt" in c.neurons.columns else (np.full(len(nz), "unknown") if need_nt else None))
     out = {}
     for cls in spec.classes:
-        S = c.W.tocsr().copy()
-        S.data = receptor.count * receptor.slow_factor(_receptor_gain(p), slow_class=cls)
-        if p.conn_cap > 0:
-            S.data = np.sign(S.data) * np.minimum(np.abs(S.data), np.float32(p.conn_cap))
-        S.eliminate_zeros()
+        if cls in MONOAMINE_CLASSES:
+            m = (sc_nz == mono_code) & (pre_nt_nz == cls)
+        else:
+            m = sc_nz == SLOW_CLASSES.index(cls)
+        m = m & (base_v != 0)
+        if m.any():
+            S = sp.csr_matrix((base_v[m].astype(np.float32, copy=False), (rows_nz[m], cols_nz[m])),
+                              shape=W_base.shape, dtype=np.float32)
+            S.sort_indices()
+        else:
+            S = sp.csr_matrix(W_base.shape, dtype=np.float32)
         out[cls] = S
     return out
 
@@ -413,6 +511,8 @@ class Brain:
         p = self.p
 
         if p.surrogate_grad:
+            if p.conductance_based:
+                raise ValueError("surrogate_grad does not support conductance_based LIF")
             if cuda_kernels or metal_kernels or cuda_sparse != "torch":
                 raise ValueError("surrogate_grad requires the Torch path; native CUDA/Metal kernels cannot backpropagate")
             if p.event_driven:
@@ -421,6 +521,19 @@ class Brain:
 
         if self.B < 1 or not math.isfinite(p.dt) or p.dt <= 0:
             raise ValueError("batch must be positive and dt must be positive and finite")
+        if p.conductance_based:
+            if not (math.isfinite(p.e_exc_mv) and p.e_exc_mv > p.v_rest):
+                raise ValueError("conductance_based requires finite e_exc_mv > v_rest")
+            if not (math.isfinite(p.e_inh_mv) and p.e_inh_mv < p.v_rest):
+                raise ValueError("conductance_based requires finite e_inh_mv < v_rest")
+            if not (math.isfinite(p.inh_df_mv) and p.inh_df_mv > 0):
+                raise ValueError("conductance_based requires finite inh_df_mv > 0")
+            if p.bg_scope not in ("all", "central"):
+                raise ValueError("bg_scope must be 'all' or 'central'")
+            if not (math.isfinite(p.bg_noise_mv) and p.bg_noise_mv >= 0):
+                raise ValueError("bg_noise_mv must be finite and >= 0")
+            if not (math.isfinite(p.mono_clip_mv) and p.mono_clip_mv >= 0):
+                raise ValueError("mono_clip_mv must be finite and >= 0")
 
         # receptor_model == "full" keeps the Torch path (no native kernel carries g_slow); the slow term itself is
         # active only when some class has a non-zero scale (self.slow, a SlowSpec) -- otherwise nothing is built.
@@ -464,21 +577,24 @@ class Brain:
         if self._slow_on and cuda_kernels:
             import warnings
             warnings.warn("the slow receptor term (receptor_model='full') is not in the native LIF kernel; using the Torch path")
-        self.cuda = cuda.use(self.device, False if (adapt_map_early or self._slow_on) else cuda_kernels)
+        self.cuda = cuda.use(self.device, False if (adapt_map_early or self._slow_on or p.conductance_based) else cuda_kernels)
         if cuda_sparse not in ("torch", "warp"):
             raise ValueError("cuda_sparse must be torch or warp")
         if cuda_sparse == "warp" and not self.cuda:
-            if cuda_kernels and (adapt_map_early or self._slow_on):          # the model option, not the caller, turned the kernels off
+            if cuda_kernels and (adapt_map_early or self._slow_on or p.conductance_based):
                 import warnings
                 warnings.warn("cuda_sparse=warp needs the native kernels, which this model configuration disables; using cuSPARSE")
                 cuda_sparse = "torch"
             else:
                 raise ValueError("cuda_sparse=warp requires CUDA kernels")
         self.cuda_sparse, self.cuda_compact = cuda_sparse, cuda_compact
+        from .connectome import MONOAMINE_CLASSES
+        self._metal_slow_ok = (not self._slow_on) or (
+            p.conductance_based and all(k in MONOAMINE_CLASSES for k in self.slow_classes))
         self.metal = (metal.use(self.device, False if adapt_map_early else metal_kernels) and self.event_driven
-                      and p.weight_dtype == "float32" and not self._slow_on)
+                      and p.weight_dtype == "float32" and self._metal_slow_ok)
         if metal_kernels and not adapt_map_early and not self.metal:
-            raise ValueError("Metal kernels need the event-driven backend with float32 weights (and no slow receptor term)")
+            raise ValueError("Metal kernels need the event-driven backend with float32 weights (and no unsupported slow receptor term)")
         if p.weight_dtype not in ("float32", "float16"):
             raise ValueError("weight_dtype must be float32 or float16")
         if p.weight_dtype == "float16" and self.device.type != "cuda":
@@ -490,14 +606,32 @@ class Brain:
         self._W_csc_np = None
         self._compact_csc_ok = False
         self._compact_synced = False
+        self._shunt_ei_mats = None
         if not _defer_weights:
             self.set_weights(W)
             self._set_slow_weights(S)
 
         self.gen = torch.Generator(device=self.device).manual_seed(seed)
+        self._noise_seed = int(seed) & 0xFFFFFFFF
         B, N, dev = self.B, self.n, self.device
         self.v = torch.full((B, N), p.v_rest, device=dev)
         self.g = torch.zeros(B, N, device=dev)
+        self.g_exc = torch.zeros(B, N, device=dev) if p.conductance_based else None
+        self.g_inh = torch.zeros(B, N, device=dev) if p.conductance_based else None
+        self._inv_df_e = 1.0 / (p.e_exc_mv - p.v_rest) if p.conductance_based else 0.0
+        self._inv_df_i = 1.0 / float(p.inh_df_mv) if p.conductance_based else 0.0
+        if p.conductance_based:
+            if p.bg_scope == "central" and "superclass" in c.neurons.columns:
+                sc_arr = c.neurons.superclass.fillna("").to_numpy()
+                bg_np = np.isin(sc_arr, CENTRAL_BG_SUPERCLASSES).astype(np.float32)
+            else:
+                bg_np = np.ones(N, dtype=np.float32)
+            self._bg_mask_np = bg_np
+            self._bg_mask = torch.from_numpy(bg_np).to(dev)
+        else:
+            self._bg_mask_np = None
+            self._bg_mask = None
+        self._mono_idx = {k: (self.slow_classes.index(k) if k in self.slow_classes else -1) for k in MONOAMINE_CLASSES}
         # slow receptor tone (mV): per active slow class (K, B, N) and its sum (B, N); K = 0 when the term is off
         self.g_slow_cls = torch.zeros(len(self.slow_classes), B, N, device=dev)
         self.g_slow = torch.zeros(B, N, device=dev)
@@ -553,6 +687,17 @@ class Brain:
             self._P = torch.tensor([p.v_rest, p.v_reset, p.v_th, self._a_m, p.dt, p.t_ref, p.adapt_jump, self._a_ad,
                                     self._a_std, self._a_r, (1 - self._a_r) * 1000.0 / p.dt, self._a_s],
                                    dtype=torch.float32, device=dev)
+            if p.conductance_based:
+                a_da = self._a_slow[self._mono_idx["dopamine"]] if self._mono_idx["dopamine"] >= 0 else 1.0
+                a_oa = self._a_slow[self._mono_idx["octopamine"]] if self._mono_idx["octopamine"] >= 0 else 1.0
+                a_ht = self._a_slow[self._mono_idx["serotonin"]] if self._mono_idx["serotonin"] >= 0 else 1.0
+                self._a_mono = (a_da, a_oa, a_ht)
+                self._P_shunt = torch.tensor([
+                    p.v_rest, p.v_reset, p.v_th, p.dt / p.tau_m, p.dt, p.t_ref, p.adapt_jump, self._a_ad,
+                    self._a_std, self._a_r, (1 - self._a_r) * 1000.0 / p.dt, self._a_s,
+                    p.e_exc_mv, p.e_inh_mv, p.bg_drive_mv, p.bg_noise_mv,
+                    a_da, a_oa, a_ht, p.oa_gain_scale, p.mono_clip_mv,
+                ], dtype=torch.float32, device=dev)
             self._rnd_buf = torch.empty(B, N, dtype=torch.float32, device=dev)
             self._drive_non_spk_clean = True
             if B == 1:
@@ -573,6 +718,7 @@ class Brain:
     def set_weights(self, W) -> None:
         """Install a (post, pre) scipy sparse matrix of synaptic weights in mV (already scaled by w_syn)."""
         self._weights_version = getattr(self, "_weights_version", 0) + 1
+        self._shunt_ei_mats = None
         if self.event_driven:
             Wc = sp.csc_matrix(W)
             if not Wc.has_canonical_format:
@@ -602,7 +748,14 @@ class Brain:
     def _set_slow_weights(self, S) -> None:
         """Install the slow-term matrices ({class: csr}, mV per transmitted spike; None = no slow term) as plain torch
         sparse matrices in class order (self.slow_classes)."""
+        if S is not None and self.metal and self.B == 1 and self.p.conductance_based:
+            self.W_slow = None  # built lazily in _step_shunt_torch if the compact Metal path ever falls back
+            if hasattr(self, "active"):
+                self._rebuild_compact_mono()
+            return
         self.W_slow = None if S is None else [sparse_matrix(S[k], self.device, dtype=torch.float32) for k in self.slow_classes]
+        if self.metal and self.B == 1 and self.p.conductance_based and hasattr(self, "active"):
+            self._rebuild_compact_mono()
 
     def _slow_update(self, W_slow: list, x: torch.Tensor, a_slow=None) -> None:
         """Decay every class tone and add the slow input of transmitted spikes x (B, N); refresh the summed tone."""
@@ -770,9 +923,63 @@ class Brain:
         return torch.as_tensor(idx, device=self.device, dtype=torch.long)
 
     def _snapshot_metal_vers(self):
-        return (self.v._version, self.g._version, self.drive._version, self.adapt._version, self.refrac._version,
+        base = (self.v._version, self.g._version, self.drive._version, self.adapt._version, self.refrac._version,
                 self.poisson_p._version, self.res._version, self.spikes._version, self.rate._version,
                 self.spike_buf._version, self.active._version, self.spike_counts._version)
+        if self.p.conductance_based:
+            return base + (self.g_exc._version, self.g_inh._version, self.g_slow_cls._version, self.g_slow._version)
+        return base
+
+    def _rebuild_compact_mono(self) -> None:
+        """Build compact active->active split monoamine CSC (ch 0=DA, 1=OA, 2=5HT) for B=1 Metal shunting."""
+        self._c_mono_ok = False
+        self._c_m_nnz = 0
+        if not (self.metal and self.B == 1 and self.p.conductance_based and self._compact_csc_ok):
+            return
+        act = self._active_np
+        n_act = len(act)
+        dev = self.device
+        if not self._slow_active or self._W_slow_cpu is None:
+            self._c_m_ptr = torch.zeros(n_act + 1, dtype=torch.int32, device=dev)
+            self._c_m_post = torch.zeros(1, dtype=torch.int32, device=dev)
+            self._c_m_w = torch.zeros(1, dtype=torch.float32, device=dev)
+            self._c_m_ch = torch.zeros(1, dtype=torch.int8, device=dev)
+            self._c_mono_ok = True
+            return
+        g2c = np.full(self.n, -1, dtype=np.int32)
+        g2c[act] = np.arange(n_act, dtype=np.int32)
+        ch_map = {"dopamine": 0, "octopamine": 1, "serotonin": 2}
+        rows_l, cols_l, w_l, ch_l = [], [], [], []
+        for cls in self.slow_classes:
+            if cls not in ch_map:
+                return
+            Sk = self._W_slow_cpu[cls].tocoo()
+            if not Sk.nnz:
+                continue
+            rc = g2c[Sk.row]; cc = g2c[Sk.col]
+            if (rc < 0).any() or (cc < 0).any():
+                return
+            rows_l.append(rc); cols_l.append(cc)
+            w_l.append(Sk.data.astype(np.float32, copy=False))
+            ch_l.append(np.full(Sk.nnz, ch_map[cls], dtype=np.int8))
+        if rows_l:
+            r_cat = np.concatenate(rows_l); c_cat = np.concatenate(cols_l)
+            w_cat = np.concatenate(w_l); ch_cat = np.concatenate(ch_l)
+            order = np.lexsort((r_cat, c_cat))
+            r_cat, c_cat, w_cat, ch_cat = r_cat[order], c_cat[order], w_cat[order], ch_cat[order]
+            m_cnt = np.bincount(c_cat, minlength=n_act)
+            m_ptr = np.empty(n_act + 1, dtype=np.int32); m_ptr[0] = 0; np.cumsum(m_cnt, out=m_ptr[1:])
+            self._c_m_ptr = torch.from_numpy(m_ptr).to(dev)
+            self._c_m_post = torch.from_numpy(r_cat.astype(np.int32, copy=False)).to(dev)
+            self._c_m_w = torch.from_numpy(w_cat).to(dev)
+            self._c_m_ch = torch.from_numpy(ch_cat).to(dev)
+            self._c_m_nnz = len(w_cat)
+        else:
+            self._c_m_ptr = torch.zeros(n_act + 1, dtype=torch.int32, device=dev)
+            self._c_m_post = torch.zeros(1, dtype=torch.int32, device=dev)
+            self._c_m_w = torch.zeros(1, dtype=torch.float32, device=dev)
+            self._c_m_ch = torch.zeros(1, dtype=torch.int8, device=dev)
+        self._c_mono_ok = True
 
     def _rebuild_compact_lif(self) -> None:
         """Build compact contiguous [0..n_act-1] CSC and state buffers for B=1 Metal LIF when all edges are active->active."""
@@ -812,6 +1019,12 @@ class Brain:
         self._c_counts = torch.empty(n_act, dtype=torch.float32, device=dev)
         self._c_spikes = torch.empty(n_act, dtype=torch.float32, device=dev)
         self._compact_csc_ok = True
+        if self.p.conductance_based:
+            self._c_g_e = torch.zeros(n_act, dtype=torch.float32, device=dev)
+            self._c_g_i = torch.zeros(n_act, dtype=torch.float32, device=dev)
+            self._c_g_mono = torch.zeros(3 * n_act, dtype=torch.float32, device=dev)
+            self._c_bg_mask = torch.from_numpy(self._bg_mask_np[act].copy()).to(dev)
+            self._rebuild_compact_mono()
 
     def _ack_active_write(self, field: str) -> None:
         """Record a known-safe write restricted to active (non-frozen) neurons so the fast Metal LIF path stays armed."""
@@ -865,6 +1078,9 @@ class Brain:
         for t in (self.g, self.g_slow, self.refrac, self.drive, self.poisson_p, self.rate, self.spikes, self.adapt,
                   self.spike_counts):
             t[sel] = 0.0
+        if self.p.conductance_based:
+            self.g_exc[sel] = 0.0
+            self.g_inh[sel] = 0.0
         self.g_slow_cls[:, sel] = 0.0
         self.res[sel] = 1.0
         self.spike_buf[:, sel] = 0.0
@@ -975,6 +1191,9 @@ class Brain:
         if self.metal:
             self._step_metal(n_steps)
             return
+        if self.p.conductance_based:
+            self._step_shunt_torch(n_steps)
+            return
         if self.cuda:
             self._step_cuda(n_steps)
             return
@@ -1033,6 +1252,111 @@ class Brain:
             self.step_count += 1
 
     @torch.no_grad()
+    def _add_shunt_ei_input(self, x: torch.Tensor) -> None:
+        """Split delayed synaptic input into excitatory conductance g_exc and inhibitory conductance g_inh."""
+        if not self.event_driven:
+            if self._shunt_ei_mats is None:
+                W = self._W_cpu.tocsr()
+                We = W.copy(); We.data = np.maximum(We.data, 0.0) * np.float32(self._inv_df_e); We.eliminate_zeros()
+                Wi = W.copy(); Wi.data = np.maximum(-Wi.data, 0.0) * np.float32(self._inv_df_i); Wi.eliminate_zeros()
+                self._shunt_ei_mats = (sparse_matrix(We, self.device, dtype=torch.float32),
+                                       sparse_matrix(Wi, self.device, dtype=torch.float32))
+            We_t, Wi_t = self._shunt_ei_mats
+            xt = x.T.contiguous()
+            self.g_exc.add_((We_t @ xt).T)
+            self.g_inh.add_((Wi_t @ xt).T)
+            return
+        nz = torch.nonzero(x)
+        if nz.shape[0] == 0:
+            return
+        bidx, pre = nz[:, 0], nz[:, 1]
+        start = self._out_ptr[pre].long()
+        cnt = self._out_ptr[pre + 1].long() - start
+        total = int(cnt.sum())
+        if total == 0:
+            return
+        seg = torch.repeat_interleave(torch.arange(nz.shape[0], device=self.device), cnt, output_size=total)
+        first = torch.repeat_interleave(torch.cumsum(cnt, 0) - cnt, cnt, output_size=total)
+        e = start[seg] + torch.arange(total, device=self.device) - first
+        tgt = self._out_post[e].long() + bidx[seg] * self.n
+        w = self._out_w[e]
+        sx = x[bidx[seg], pre[seg]]
+        pos = w > 0
+        if pos.any():
+            self.g_exc.view(-1).index_add_(0, tgt[pos], (w[pos] * self._inv_df_e) * sx[pos])
+        neg = ~pos
+        if neg.any():
+            self.g_inh.view(-1).index_add_(0, tgt[neg], ((-w[neg]) * self._inv_df_i) * sx[neg])
+
+    @torch.no_grad()
+    def _step_shunt_torch(self, n_steps: int) -> None:
+        """Exact Torch reference for conductance-based shunting LIF + split DA/OA/5-HT monoamines."""
+        p = self.p
+        if self._slow_active and self.W_slow is None and self._W_slow_cpu is not None:
+            self.W_slow = [sparse_matrix(self._W_slow_cpu[k], self.device, dtype=torch.float32) for k in self.slow_classes]
+        idx_da, idx_oa, idx_ht = self._mono_idx["dopamine"], self._mono_idx["octopamine"], self._mono_idx["serotonin"]
+        dt_over_tau = p.dt / p.tau_m
+        bg_base = self._bg_mask[None] * p.bg_drive_mv
+        for _ in range(n_steps):
+            x = self.spike_buf[self.buf_pos]
+            self.g_exc.mul_(self._a_s)
+            self.g_inh.mul_(self._a_s)
+            self._add_shunt_ei_input(x)
+            if self._slow_active:
+                self._slow_update(self.W_slow, x)
+            g_da = self.g_slow_cls[idx_da] if idx_da >= 0 else 0.0
+            g_oa = self.g_slow_cls[idx_oa] if idx_oa >= 0 else 0.0
+            g_ht = self.g_slow_cls[idx_ht] if idx_ht >= 0 else 0.0
+            if idx_oa >= 0:
+                oa_mult = torch.clamp(1.0 + g_oa * p.oa_gain_scale, 0.25, 2.5)
+                ge_eff = self.g_exc * oa_mult
+            else:
+                ge_eff = self.g_exc
+            if idx_da >= 0 or idx_ht >= 0:
+                mono_mv = torch.clamp(g_da + g_ht, -p.mono_clip_mv, p.mono_clip_mv)
+            else:
+                mono_mv = 0.0
+            if p.bg_noise_mv > 0.0:
+                noise_t = torch.from_numpy(_shunt_noise_np(self.n, self.B, self.step_count, self._noise_seed)).to(self.device)
+                bg = bg_base + (self._bg_mask[None] * p.bg_noise_mv) * noise_t
+            else:
+                bg = bg_base
+            g_tot = 1.0 + ge_eff + self.g_inh
+            v_inf = (p.v_rest + ge_eff * p.e_exc_mv + self.g_inh * p.e_inh_mv
+                     + self.drive - self.adapt + bg + mono_mv) / g_tot
+            vo = self.v.clone()
+            a_eff = torch.exp(-dt_over_tau * g_tot)
+            torch.add(v_inf, (vo - v_inf) * a_eff, out=self.v)
+            self.g.copy_(ge_eff * (p.e_exc_mv - vo) + self.g_inh * (p.e_inh_mv - vo))
+            in_ref = self.refrac > 0
+            torch.where(in_ref, torch.full_like(self.v, p.v_reset), self.v, out=self.v)
+            torch.clamp(self.refrac - p.dt, min=0.0, out=self.refrac)
+            torch.mul((self.v >= p.v_th).float(), self.active, out=self.spikes)
+            spikes = self.spikes
+            if self._poisson_on:
+                forced = (torch.rand(self.v.shape, generator=self.gen, device=self.device) < self.poisson_p).float()
+                torch.maximum(spikes, forced, out=spikes)
+            fired = spikes > 0
+            torch.where(fired, torch.full_like(self.v, p.v_reset), self.v, out=self.v)
+            torch.where(fired, torch.full_like(self.refrac, p.t_ref), self.refrac, out=self.refrac)
+            if self.adapt_jump_vec is not None:
+                self.adapt.mul_(self._a_ad).add_(spikes * self.adapt_jump_vec)
+            elif p.adapt_jump > 0:
+                self.adapt.mul_(self._a_ad).add_(spikes, alpha=p.adapt_jump)
+            if self._std_on:
+                self.spike_buf[self.buf_pos] = spikes * self.res
+                torch.where(fired, self.res * (1 - self.std_u_vec), self.res, out=self.res)
+                torch.sub(1.0, (1.0 - self.res) * self._a_std, out=self.res)
+            else:
+                self.spike_buf[self.buf_pos] = spikes
+            self.buf_pos = (self.buf_pos + 1) % self.n_delay
+            if self.record_activity:
+                self.spike_counts.add_(spikes)
+            self.rate.mul_(self._a_r).add_(spikes * ((1 - self._a_r) * 1000.0 / p.dt))
+            self.t += p.dt
+            self.step_count += 1
+
+    @torch.no_grad()
     def _step_metal(self, n_steps: int) -> None:
         """The step loop as Metal launches: compacted scatter, Poisson draws, fused update + next-step g pre-decay."""
         if n_steps <= 0:
@@ -1041,6 +1365,70 @@ class Brain:
         flags = (1 if self._poisson_on else 0) | (2 if self._std_on else 0) | (4 if self.record_activity else 0) | (8 if p.adapt_jump > 0 else 0)
         use_fast = (self.B == 1 and self.cuda_compact and self._fast_lif_ok
                     and self._fast_vers == self._snapshot_metal_vers())
+        if p.conductance_based:
+            if not (use_fast and self._compact_csc_ok and self._c_mono_ok):
+                if self.B == 1:
+                    self._fast_lif_ok = False
+                    self._compact_synced = False
+                self._step_shunt_torch(n_steps)
+                return
+            D = self.n_delay
+            slots = self._ring_slots
+            r_pos = self._ring_pos
+            idx_da, idx_oa, idx_ht = self._mono_idx["dopamine"], self._mono_idx["octopamine"], self._mono_idx["serotonin"]
+            do_mono_decay = bool(self._slow_active)
+            do_mono_scatter = bool(self._slow_active and self._c_m_nnz > 0)
+            a_da, a_oa, a_ht = self._a_mono
+            if not self._compact_synced:
+                metal.gather_brain_state(self._active_ids, self.v, self.g, self.drive, self.adapt, self.refrac,
+                                         self.poisson_p, self.res, self.std_u_vec, self.rate, self.spike_counts,
+                                         self._c_v, self._c_g, self._c_drive, self._c_adapt, self._c_refrac,
+                                         self._c_poisson, self._c_res, self._c_std_u, self._c_rate, self._c_counts)
+                metal.gather_shunt_state(self._active_ids, self.g_exc, self.g_inh, self.g_slow_cls,
+                                         self._c_g_e, self._c_g_i, self._c_g_mono, idx_da, idx_oa, idx_ht, self.n)
+                self._compact_synced = True
+            else:
+                metal.gather_brain_inputs(self._active_ids, self.drive, self.poisson_p, self._c_drive, self._c_poisson)
+            n_act = self._active_ids.numel()
+            for step_i in range(n_steps):
+                if step_i == 0:
+                    metal.decay_shunt_all(self._c_g_e, self._c_g_i, self._c_g_mono,
+                                          self._a_s, a_da, a_oa, a_ht, do_mono_decay)
+                w_pos = (r_pos + D) % slots
+                metal.scatter_from_list_ei(self._c_out_ptr, self._c_out_post, self._out_w,
+                                           self._spk_cnts[r_pos], self._spk_idxs[r_pos], self._spk_vals[r_pos],
+                                           self._c_g_e, self._c_g_i,
+                                           self._c_m_ptr, self._c_m_post, self._c_m_w, self._c_m_ch, self._c_g_mono,
+                                           self._inv_df_e, self._inv_df_i, n_act, do_mono_scatter, 64)
+                if self._poisson_on:
+                    rnd = torch.rand(self.v.shape, generator=self.gen, out=self._rnd_buf)
+                else:
+                    rnd = self.poisson_p
+                step_flags = (flags
+                              | (16 if step_i + 1 < n_steps else 0)
+                              | (64 if step_i + 1 == n_steps else 0)
+                              | (128 if step_i >= n_steps - D else 0))
+                metal.lif_compact_shunt(self._c_v, self._c_g_e, self._c_g_i, self._c_g_mono, self._c_g,
+                                        self._c_drive, self._c_adapt, self._c_refrac, self._c_poisson, rnd,
+                                        self._c_res, self._c_std_u, self._c_rate, self._c_counts,
+                                        self._active_ids, self._c_spikes, self.spike_buf[self.buf_pos],
+                                        self._P_shunt, self._spk_cnts[w_pos], self._spk_idxs[w_pos],
+                                        self._spk_vals[w_pos], self._spk_cnts[r_pos], self._c_bg_mask,
+                                        step_flags, self.step_count, self._noise_seed)
+                r_pos = (r_pos + 1) % slots
+                self.buf_pos = (self.buf_pos + 1) % D
+                self.t += p.dt
+                self.step_count += 1
+            metal.scatter_brain_state(self._active_ids, self._c_v, self._c_g, self._c_adapt, self._c_refrac,
+                                      self._c_res, self._c_rate, self._c_spikes, self._c_counts,
+                                      self.v, self.g, self.adapt, self.refrac, self.res, self.rate,
+                                      self.spikes, self.spike_counts, self.record_activity)
+            metal.scatter_shunt_state(self._active_ids, self._c_g_e, self._c_g_i, self._c_g_mono,
+                                      self.g_exc, self.g_inh, self.g_slow_cls, self.g_slow,
+                                      idx_da, idx_oa, idx_ht, self.n)
+            self._ring_pos = r_pos
+            self._fast_vers = self._snapshot_metal_vers()
+            return
         if use_fast and self._compact_csc_ok:
             D = self.n_delay
             slots = self._ring_slots

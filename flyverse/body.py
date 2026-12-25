@@ -21,7 +21,8 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from .motor import MotorGroups, WingGroups, MotorRates, motor_groups, wing_groups, read_motor, LH_ODOUR_TYPES
+from .motor import (MotorGroups, WingGroups, MotorRates, motor_groups, wing_groups, read_motor,
+                    LH_ODOUR_TYPES, STEERING_DN_TYPES, STEERING_DN_WEIGHTS)
 
 TRIPOD_OFFSET = (0.0, 0.5, 0.5, 0.0, 0.0, 0.5)   # leg phases at rest, order L1 R1 L2 R2 L3 R3: L1 R2 L3 at 0, R1 L2 R3 at 1/2
 
@@ -361,6 +362,9 @@ class Locomotion:
     # opt-in leg cycle (LegCycle; None = off, the shipped path): advanced at the end of step() from the realised
     # speed / yaw rate; read by nothing in this class
     cycle: object = None
+    # opt-in 2026 hierarchical steering DN pool (DNa02 + DNa01 + DNa03 + DNa11 + DNg13); False = DNa02 only (raw)
+    use_steering_pool: bool = False
+    steering_weights: tuple = STEERING_DN_WEIGHTS
 
     def proprio_state(self, fly: FlyState, motor, haltere_sides=None) -> dict:
         """The scalar body state the opt-in proprioception transducer reads (the batched twin is
@@ -378,7 +382,7 @@ class Locomotion:
             out["haltere_R"] = 0.0 if motor is None else float(np.asarray(hR).reshape(-1)[0])
         return out
 
-    def readout(self, motor, g: MotorGroups | None = None, dt_s: float = 0.01) -> dict:
+    def readout(self, motor, g: MotorGroups | None = None, dt_s: float = 0.01, steering: dict | None = None) -> dict:
         # Legacy (Brain, MotorGroups) probes use the same raw-rate adapter.
         motor = read_motor(motor, groups=g) if g is not None else motor
         fwd, back = motor.fwd_dn, motor.back_dn
@@ -391,12 +395,21 @@ class Locomotion:
         opto = asym - self._opto_bias
         back_eff = max(back - self.mdn_threshold, 0.0) if np.isscalar(back) else np.maximum(back - self.mdn_threshold, 0.0)
         speed = self.baseline_speed + self.k_fwd * fwd + self.k_leg * 0.5 * (lL + lR) - self.k_back * back_eff
-        yaw = self.k_opto * opto - self.k_turn * (tR - tL) + self.k_leg_turn * (lL - lR)
+        if self.use_steering_pool and steering is not None:
+            turn_lr = sum(float(w) * (float(steering[t][0]) - float(steering[t][1]))
+                          for t, w in zip(STEERING_DN_TYPES, self.steering_weights) if t in steering)
+            yaw = self.k_opto * opto + self.k_turn * turn_lr + self.k_leg_turn * (lL - lR)
+        else:
+            turn_lr = None
+            yaw = self.k_opto * opto - self.k_turn * (tR - tL) + self.k_leg_turn * (lL - lR)
+        rates = {"fwdDN": fwd, "MDN": back, "opto_L": oL, "opto_R": oR, "wind_L": motor.wind_ipsi_L, "wind_R": motor.wind_ipsi_R,
+                 "LH odour": max(motor.lh_odour.values()) if motor.lh_odour else 0.0, "DNa02_L": tL, "DNa02_R": tR, "legMN_L": lL, "legMN_R": lR, "MN9": motor.proboscis}
+        if turn_lr is not None:
+            rates["steer_pool"] = turn_lr
         return {"speed": float(np.clip(speed, -self.max_speed, self.max_speed)),
                 "yaw": float(np.clip(yaw, -self.max_yaw, self.max_yaw)),
                 "proboscis": float(np.clip(motor.proboscis / 30.0, 0, 1)),
-                "rates": {"fwdDN": fwd, "MDN": back, "opto_L": oL, "opto_R": oR, "wind_L": motor.wind_ipsi_L, "wind_R": motor.wind_ipsi_R,
-                          "LH odour": max(motor.lh_odour.values()) if motor.lh_odour else 0.0, "DNa02_L": tL, "DNa02_R": tR, "legMN_L": lL, "legMN_R": lR, "MN9": motor.proboscis}}
+                "rates": rates}
 
     def step(self, fly: FlyState, cmd: dict, dt_s: float, bounds) -> None:
         """Walk. `bounds` is a surfaces.Surfaces (the fly sticks to faces, walks over edges and up walls) or,

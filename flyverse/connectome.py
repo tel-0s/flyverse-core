@@ -104,6 +104,7 @@ RECEPTOR_NET_RULES = ("class", "abs", "nonmda")
 # Octalpha2R, 5-HT1/2/7) get separate scales and time constants in LIFParams (docs/audits/slow_term.md); 'none' = no
 # slow sign. Histamine has no slow group, so it never carries a class.
 SLOW_CLASSES = ["none", "metabotropic_classical", "monoamine"]
+MONOAMINE_CLASSES = ("dopamine", "octopamine", "serotonin")
 SLOW_CLASS_OF_TRANSMITTER = {"acetylcholine": 1, "gaba": 1, "glutamate": 1, "histamine": 1,
                              "dopamine": 2, "octopamine": 2, "serotonin": 2}
 SIGN0_COUNTS_FILE = "sign0_counts.npz"
@@ -150,9 +151,10 @@ class ReceptorSigns:
             f = f * g[self.fast_gain]
         return f
 
-    def slow_factor(self, gain: dict | None = None, slow_class: str | None = None) -> np.ndarray:
+    def slow_factor(self, gain: dict | None = None, slow_class: str | None = None,
+                    pre_nt: np.ndarray | None = None) -> np.ndarray:
         """Per-entry slow multiplier: slow_sign (x the gain-class factor when `gain` is given), restricted to the
-        entries of one SLOW_CLASSES name when `slow_class` is given (the others become 0)."""
+        entries of one SLOW_CLASSES or MONOAMINE_CLASSES name when `slow_class` is given (the others become 0)."""
         f = self.slow_sign.astype(np.float32)
         if gain:
             g = np.array([float(gain.get(k, 1.0)) for k in GAIN_CLASSES], dtype=np.float32)
@@ -160,7 +162,13 @@ class ReceptorSigns:
         if slow_class is not None:
             if self.slow_class is None:
                 raise ValueError("this ReceptorSigns carries no slow_class codes")
-            f = f * (self.slow_class == SLOW_CLASSES.index(slow_class)).astype(np.float32)
+            if slow_class in MONOAMINE_CLASSES:
+                if pre_nt is None:
+                    raise ValueError(f"slow_class={slow_class!r} requires presynaptic transmitter labels `pre_nt`")
+                m = (self.slow_class == SLOW_CLASSES.index("monoamine")) & (np.asarray(pre_nt) == slow_class)
+                f = f * m.astype(np.float32)
+            else:
+                f = f * (self.slow_class == SLOW_CLASSES.index(slow_class)).astype(np.float32)
         return f
 
     def coverage(self, W: sp.csr_matrix) -> pd.DataFrame:
@@ -399,19 +407,19 @@ def sign0_counts(c: "Connectome", W: sp.csr_matrix | None = None, cache_dir: Pat
         warnings.warn(f"{path} was built for a graph of {n_ref} neurons, this reference has {c.reference.n}; ignored")
         return None
     W = c.W.tocsr() if W is None else W.tocsr()
-    coo = W.tocoo()
     ref_idx = c.reference.index_of(c.neurons.bodyId.to_numpy()) if c.reference is not c else np.arange(c.n)
     out = np.zeros(W.nnz, dtype=np.float32)
     if not len(key):
         return out
-    zero = coo.data == 0
-    if not zero.any():
+    z_pos = np.flatnonzero(W.data == 0)
+    if not len(z_pos):
         return out
-    q = ref_idx[coo.row[zero]].astype(np.int64) * n_ref + ref_idx[coo.col[zero]]
+    z_row = np.searchsorted(W.indptr[1:], z_pos, side="right")
+    z_col = W.indices[z_pos]
+    q = ref_idx[z_row].astype(np.int64) * n_ref + ref_idx[z_col]
     pos = np.minimum(np.searchsorted(key, q), len(key) - 1)
     hit = key[pos] == q
-    vals = np.where(hit, cnt[pos], 0.0).astype(np.float32)
-    out[np.flatnonzero(zero)] = vals
+    out[z_pos] = np.where(hit, cnt[pos], 0.0).astype(np.float32)
     return out
 
 KEEP_COLS = ["bodyId", "type", "instance", "superclass", "class", "subclass", "somaSide", "somaNeuromere",

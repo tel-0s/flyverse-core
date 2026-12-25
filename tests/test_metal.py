@@ -513,5 +513,166 @@ class TraceTests(unittest.TestCase):
         torch.testing.assert_close(bm_ret, bt_ret, rtol=1e-5, atol=1e-5)
 
 
+@unittest.skipUnless(HAVE, "Metal kernels need an MPS device")
+class BiophysicalStackTests(unittest.TestCase):
+    def _mono_graph(self):
+        import pandas as pd
+        import tempfile
+        from pathlib import Path
+        from flyverse import connectome as cn
+        # 12 cells: 0..3 cb_intrinsic (ACh, GABA, DA, OA), 4..5 cb_intrinsic (5HT, ACh target),
+        # 6..7 DNa02 L/R, 8..9 DNa03 L/R (descending_neuron), 10 vnc_motor (DLMn), 11 ol_intrinsic (frozen)
+        rows = [
+            dict(bodyId=1, type="TA", superclass="cb_intrinsic", nt="acetylcholine", somaSide="L"),
+            dict(bodyId=2, type="TG", superclass="cb_intrinsic", nt="gaba", somaSide="L"),
+            dict(bodyId=3, type="TDA", superclass="cb_intrinsic", nt="dopamine", somaSide="L"),
+            dict(bodyId=4, type="TOA", superclass="cb_intrinsic", nt="octopamine", somaSide="L"),
+            dict(bodyId=5, type="THT", superclass="cb_intrinsic", nt="serotonin", somaSide="L"),
+            dict(bodyId=6, type="POST", superclass="cb_intrinsic", nt="acetylcholine", somaSide="L"),
+            dict(bodyId=7, type="DNa02", superclass="descending_neuron", nt="acetylcholine", somaSide="L"),
+            dict(bodyId=8, type="DNa02", superclass="descending_neuron", nt="acetylcholine", somaSide="R"),
+            dict(bodyId=9, type="DNa03", superclass="descending_neuron", nt="acetylcholine", somaSide="L"),
+            dict(bodyId=10, type="DNa03", superclass="descending_neuron", nt="acetylcholine", somaSide="R"),
+            dict(bodyId=11, type="DLMn", superclass="vnc_motor", subclass="wm", nt="acetylcholine", somaSide="L"),
+            dict(bodyId=12, type="Mi1", superclass="ol_intrinsic", nt="acetylcholine", somaSide="L"),
+        ]
+        n = pd.DataFrame(rows)
+        n["class"] = ""; n["subclass"] = n.get("subclass", pd.Series([""] * len(n))).fillna("")
+        n["sign"] = np.array([cn.NT_SIGN[x] for x in n.nt], dtype=np.float32)
+        # Edges (post, pre, signed_w, raw_count): monoamine edges carry 0 in W and non-zero raw count
+        edges = [
+            (5, 0, 25.0, 25.0), (5, 1, -20.0, 20.0),          # E + I onto POST
+            (5, 2, 0.0, 30.0), (5, 3, 0.0, 35.0), (5, 4, 0.0, 25.0),   # DA / OA / 5HT onto POST
+            (6, 5, 30.0, 30.0), (7, 5, 15.0, 15.0), (8, 5, 25.0, 25.0), (9, 5, 10.0, 10.0),
+            (10, 6, 20.0, 20.0), (11, 0, 10.0, 10.0),
+        ]
+        post = [e[0] for e in edges]; pre = [e[1] for e in edges]
+        W = sp.csr_matrix((np.array([e[2] for e in edges], np.float32), (post, pre)), shape=(len(n), len(n)))
+        W.sort_indices()
+        # Align raw counts with sorted CSR order
+        cnt_map = {(e[0], e[1]): e[3] for e in edges}
+        coo = W.tocoo()
+        counts = np.array([cnt_map[(int(r), int(q))] for r, q in zip(coo.row, coo.col)], dtype=np.float32)
+        c = cn.Connectome(n, W, pd.Series(np.arange(len(n)), index=n.bodyId))
+        tmp = tempfile.TemporaryDirectory()
+        table = Path(tmp.name) / "rec.csv"
+        cols = ["malecns_type", "transmitter", "fast_sign", "fast_gain_class", "slow_sign", "slow_gain_class",
+                "fast_sign_abs", "fast_gain_class_abs", "slow_sign_abs", "slow_gain_class_abs",
+                "fast_sign_nonmda", "fast_gain_class_nonmda", "tier"]
+        trows = [
+            ["POST", "dopamine", 0, "none", 1, "high", 0, "none", 1, "high", 0, "none", "exact"],
+            ["POST", "octopamine", 0, "none", 1, "high", 0, "none", 1, "high", 0, "none", "exact"],
+            ["POST", "serotonin", 0, "none", -1, "mid", 0, "none", -1, "mid", 0, "none", "exact"],
+        ]
+        pd.DataFrame(trows, columns=cols).to_csv(table, index=False)
+        rs = cn.receptor_signs(c, table_path=table, net_rule="abs", counts=counts)
+        return c, rs, table, tmp
+
+    def test_shunting_split_monoamine_metal_matches_torch_and_oa_preserves_inhibition(self):
+        c, rs, table, tmp = self._mono_graph()
+        try:
+            lp = LIFParams.biophysical(receptor_table=str(table), input_norm_alpha=0.0, path_gain=[],
+                                       type_path_gain=[], same_type_gain=1.0, bg_drive_mv=1.8, bg_noise_mv=2.5)
+            bm = Brain(c, lp, device="mps", seed=13, batch=1, metal_kernels=True, receptor=rs)
+            bt = Brain(c, lp, device="mps", seed=13, batch=1, metal_kernels=False, receptor=rs)
+            self.assertTrue(bm.metal and bm._compact_csc_ok and bm._c_mono_ok)
+            self.assertFalse(bt.metal)
+            for br in (bm, bt):
+                br.record_activity = True
+                br.freeze([11]); br.prune([11])
+                br.set_poisson([0, 1, 2, 3, 4], [250.0, 180.0, 220.0, 260.0, 190.0])
+            bm._ack_active_write("poisson_p")
+            bm.step(40); bt.step(40)
+            self.assertTrue(bm._fast_lif_ok and bm._compact_synced)
+            for name in ("spikes", "spike_counts", "refrac"):
+                torch.testing.assert_close(getattr(bm, name), getattr(bt, name), rtol=0, atol=0, msg=name)
+            for name in ("v", "g", "g_exc", "g_inh", "g_slow", "g_slow_cls", "rate", "adapt", "res", "spike_buf"):
+                torch.testing.assert_close(getattr(bm, name), getattr(bt, name), rtol=1e-4, atol=1e-4, msg=name)
+            # Central-brain bg_scope leaves vnc_motor (cell 10) untouched by bg_drive/bg_noise
+            self.assertEqual(float(bm._bg_mask[10]), 0.0)
+            self.assertEqual(float(bm._bg_mask[5]), 1.0)
+            # OA modulates excitatory conductance ONLY: with pure inhibition and high OA, membrane stays hyperpolarized
+            bm.reset(); bt.reset()
+            self.assertTrue(bm._fast_lif_ok and not bm._compact_synced)
+            self.assertEqual(float(bm.g_exc.abs().sum() + bm.g_inh.abs().sum()), 0.0)
+            idx_oa = bm.slow_classes.index("octopamine")
+            for br in (bm, bt):
+                br.g_inh[0, 5] = 0.8
+                br.g_slow_cls[idx_oa, 0, 5] = 5.0
+                br.g_slow[0, 5] = 5.0
+            bm.step(5); bt.step(5)
+            # External edit invalidated compact fast path and fell back cleanly matching Torch
+            self.assertFalse(bm._fast_lif_ok)
+            self.assertLess(float(bm.v[0, 5]), lp.v_rest + lp.bg_drive_mv)
+            torch.testing.assert_close(bm.v, bt.v, rtol=1e-5, atol=1e-5)
+            torch.testing.assert_close(bm.g_inh, bt.g_inh, rtol=1e-5, atol=1e-5)
+            # FlyBrain state_dict / load_state_dict round-trip for biophysical LIFParams
+            fb = FlyBrain(c, device="mps", seed=7, lif_params=lp, optic=None)
+            fb.brain.set_poisson([0, 2, 3], 200.0)
+            fb.step(10.0)
+            saved = fb.state_dict()
+            self.assertIn("g_exc", saved["brain"]); self.assertIn("g_inh", saved["brain"])
+            fb.step(10.0); expected = fb.brain.v.clone()
+            fb.load_state_dict(saved); fb.step(10.0)
+            torch.testing.assert_close(fb.brain.v, expected, rtol=1e-5, atol=1e-5)
+        finally:
+            tmp.cleanup()
+
+    def test_steering_pool_readout_and_locomotion_sign(self):
+        from flyverse import body, motor
+        c, _, _, tmp = self._mono_graph()
+        try:
+            sg = motor.steering_groups(c, allow_missing_vnc=True)
+            b = Brain(c, LIFParams(receptor_model=None), device="mps", seed=0)
+            b.rate[0, 6] = 20.0   # DNa02_L
+            b.rate[0, 7] = 5.0    # DNa02_R
+            b.rate[0, 8] = 16.0   # DNa03_L
+            b.rate[0, 9] = 4.0    # DNa03_R
+            st = motor.read_steering(b, sg)
+            self.assertAlmostEqual(st["DNa02"][0], 20.0, places=5)
+            self.assertAlmostEqual(st["DNa02"][1], 5.0, places=5)
+            self.assertAlmostEqual(st["DNa03"][0], 16.0, places=5)
+            self.assertAlmostEqual(st["DNa03"][1], 4.0, places=5)
+            loco_raw = body.Locomotion()
+            loco_pool = body.Locomotion(use_steering_pool=True)
+            mr = motor.read_motor(b, motor.motor_groups(c, allow_missing_vnc=True), motor.wing_groups(c, allow_missing_vnc=True))
+            mr2, st2 = motor.read_motor_and_steering(b, motor.motor_groups(c, allow_missing_vnc=True),
+                                                     motor.wing_groups(c, allow_missing_vnc=True), sg)
+            self.assertEqual(mr, mr2)
+            for k in st:
+                np.testing.assert_allclose(st[k], st2[k], rtol=1e-5, atol=1e-5)
+            cmd_raw = loco_raw.readout(mr)
+            cmd_pool = loco_pool.readout(mr, steering=st)
+            self.assertNotIn("steer_pool", cmd_raw["rates"])
+            self.assertIn("steer_pool", cmd_pool["rates"])
+            # L > R => positive (left) yaw, stronger when DNa03_L also fires
+            self.assertGreater(cmd_pool["yaw"], 0.0)
+            want_pool = 0.40 * (20.0 - 5.0) + 0.25 * (16.0 - 4.0)
+            self.assertAlmostEqual(cmd_pool["rates"]["steer_pool"], want_pool, places=5)
+        finally:
+            tmp.cleanup()
+
+    def test_optic_half_integer_sell16_parity(self):
+        from flyverse.optic import _try_sell16
+        rng = np.random.default_rng(55)
+        rows, cols = 400, 400
+        # 75,000 draws -> >55,000 unique half-integer scaled entries (mimicking receptor_gain 0.5 / 1.0 / 1.5)
+        r = rng.integers(0, rows, size=75_000)
+        q = rng.integers(0, cols, size=75_000)
+        rs = rng.uniform(0.01, 0.1, size=rows).astype(np.float32)
+        half_w = rng.choice([-1.5, -1.0, -0.5, 0.5, 1.0, 1.5], size=75_000).astype(np.float32)
+        M = sp.csr_matrix((half_w * rs[r], (r, q)), shape=(rows, cols), dtype=np.float32)
+        M.sum_duplicates(); M.sort_indices()
+        # Re-normalize after sum_duplicates so entries are exact half-integers * rs[row]
+        rid = np.repeat(np.arange(rows, dtype=np.int32), np.diff(M.indptr))
+        M.data = (np.rint(M.data / (0.5 * rs[rid])) * 0.5 * rs[rid]).astype(np.float32)
+        sell = _try_sell16(M, rs, "mps")
+        self.assertIsNotNone(sell)
+        x = torch.randn(1, cols, dtype=torch.float32)
+        y = sell.matvec(x.to("mps")).cpu()
+        ref = torch.from_numpy((M @ x.numpy()[0]).astype(np.float32))[None]
+        torch.testing.assert_close(y, ref, rtol=1e-4, atol=1e-4)
+
+
 if __name__ == "__main__":
     unittest.main()

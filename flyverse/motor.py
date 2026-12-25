@@ -156,6 +156,57 @@ def read_haltere_sides(brain, groups: dict):
     return tuple(out)
 
 
+# 2026 hierarchical steering DN pool (Feng et al., bioRxiv 2026; Liao et al. 2026; Rayshubskiy et al., Neuron 2025;
+# Yang et al., Cell 2024). All 5 populations share identical sign convention (somaSide L > R => left turn, +yaw).
+STEERING_DN_TYPES = ("DNa02", "DNa01", "DNa03", "DNa11", "DNg13")
+STEERING_DN_WEIGHTS = (0.40, 0.20, 0.25, 0.20, 0.15)
+
+
+def steering_groups(c: Connectome, *, allow_missing_vnc: bool = False) -> dict:
+    """Opt-in 5-DN hierarchical steering groups split by somaSide, for `read_steering`."""
+    if not allow_missing_vnc:
+        c.require("vnc")
+    return {
+        "L": {t: c.select(type=t, somaSide="L") for t in STEERING_DN_TYPES},
+        "R": {t: c.select(type=t, somaSide="R") for t in STEERING_DN_TYPES},
+    }
+
+
+def read_steering(brain, groups: dict) -> dict:
+    """Opt-in hierarchical steering DN readout: {type_name: (rate_L, rate_R)} in Hz (scalars for B=1, (B,) otherwise).
+    Lives beside `MotorRates` so `MotorRates` fields and tests/test_bit_identity.py stay untouched."""
+    import torch
+    names = tuple(groups["L"].keys())
+    raw = [np.asarray(groups[side][t], dtype=np.int64) for side in ("L", "R") for t in names]
+    key = (names, tuple((a.shape, a.tobytes()) for a in raw))
+    cached = getattr(brain, "_steering_idx_cache", None)
+    if cached is None or cached[0] != key:
+        counts = [len(a) for a in raw]
+        flat = np.concatenate(raw) if sum(counts) else np.empty(0, dtype=np.int64)
+        idx_t = torch.as_tensor(flat, device=brain.device, dtype=torch.long) if len(flat) else None
+        slices = []
+        pos = 0
+        for cnt in counts:
+            slices.append((pos, pos + cnt))
+            pos += cnt
+        brain._steering_idx_cache = (key, idx_t, slices, names)
+    _, idx_t, slices, names = brain._steering_idx_cache
+    if idx_t is None:
+        z = 0.0 if brain.B == 1 else np.zeros(brain.B, dtype=np.float32)
+        return {t: (z, z.copy() if isinstance(z, np.ndarray) else z) for t in names}
+    vals = brain.rate[:, idx_t].detach().cpu().numpy()
+    b1 = brain.B == 1
+    n_t = len(names)
+    out = {}
+    for i, t in enumerate(names):
+        sL, eL = slices[i]
+        sR, eR = slices[n_t + i]
+        vL = vals[:, sL:eL].mean(axis=1) if eL > sL else np.zeros(brain.B, dtype=np.float32)
+        vR = vals[:, sR:eR].mean(axis=1) if eR > sR else np.zeros(brain.B, dtype=np.float32)
+        out[t] = (float(vL[0]), float(vR[0])) if b1 else (vL.copy(), vR.copy())
+    return out
+
+
 @dataclass(frozen=True)
 class MotorRates:
     """Independent CPU snapshot: scalars for B=1, arrays (B,) otherwise. Missing groups read zero."""
@@ -234,7 +285,19 @@ _MOTOR_FIELDS = ("fwd_dn", "back_dn", "turn_L", "turn_R", "opto_L", "opto_R", "w
 _WING_FIELDS = tuple(f.name for f in fields(WingGroups))
 
 
-def _read_cuda_motor(brain, groups, wings):
+def read_motor_and_steering(brain, groups: MotorGroups | None = None, wings: WingGroups | None = None,
+                            steering: dict | None = None) -> tuple[MotorRates, dict | None]:
+    """Gather MotorRates and optional 5-DN steering rates in a single GPU reduction/sync when on Metal/CUDA."""
+    if steering is None:
+        return read_motor(brain, groups, wings), None
+    groups = groups if groups is not None else motor_groups(brain.c)
+    wings = wings if wings is not None else wing_groups(brain.c)
+    if getattr(brain, "cuda", False) or getattr(brain, "metal", False):
+        return _read_cuda_motor(brain, groups, wings, steering=steering)
+    return read_motor(brain, groups, wings), read_steering(brain, steering)
+
+
+def _read_cuda_motor(brain, groups, wings, steering: dict | None = None):
     """One small GPU reduction and one transfer; full rates stay at diagnostic cadence."""
     import torch
     from . import cuda, metal
@@ -242,6 +305,9 @@ def _read_cuda_motor(brain, groups, wings):
     raw = [np.asarray(getattr(groups, name)) for name in _MOTOR_FIELDS]
     raw += [np.asarray(getattr(wings, name)) for name in _WING_FIELDS]
     raw += [np.asarray(idx) for _, idx in channels]
+    steer_names = tuple(steering["L"].keys()) if steering is not None else ()
+    steer_raw = ([np.asarray(steering[side][t]) for side in ("L", "R") for t in steer_names]
+                 if steering is not None else [])
     gloms = groups.pn_names
     pn_arr = np.asarray(groups.pn)
     pn_glom_arr = np.asarray(groups.pn_glom) if groups.pn_glom is not None else np.empty(0, dtype=np.int64)
@@ -250,6 +316,8 @@ def _read_cuda_motor(brain, groups, wings):
     # (including in-place writes) immediately rebuild the packed index table without re-splitting PN glomeruli per frame.
     key = (tuple((a.dtype.str, a.shape, a.tobytes()) for a in raw),
            tuple(ch for ch, _ in channels),
+           steer_names,
+           tuple((a.dtype.str, a.shape, a.tobytes()) for a in steer_raw),
            (pn_arr.dtype.str, pn_arr.shape, pn_arr.tobytes()),
            (pn_glom_arr.dtype.str, pn_glom_arr.shape, pn_glom_arr.tobytes()),
            gloms_key)
@@ -268,6 +336,8 @@ def _read_cuda_motor(brain, groups, wings):
             pn_cells = {name: int(counts[i]) for i, name in enumerate(gloms)}
         else:
             pn_cells = {}
+        if steer_raw:
+            indices.extend(steer_raw)
         if any(idx.ndim != 1 or (idx.size and (not np.issubdtype(idx.dtype, np.integer) or
                 (idx < 0).any() or (idx >= brain.n).any())) for idx in indices):
             raise ValueError("motor groups must be vectors of connectome indices")
@@ -277,8 +347,8 @@ def _read_cuda_motor(brain, groups, wings):
         idx = torch.tensor(flat, device=brain.device, dtype=torch.int32)
         base_names = _MOTOR_FIELDS + _WING_FIELDS
         ch_names = tuple(ch for ch, _ in channels)
-        brain._cuda_motor_groups = (key, ptr, idx, base_names, ch_names, gloms_key, pn_cells)
-    _, ptr, idx, base_names, ch_names, gloms_key, pn_cells = brain._cuda_motor_groups
+        brain._cuda_motor_groups = (key, ptr, idx, base_names, ch_names, gloms_key, pn_cells, steer_names)
+    _, ptr, idx, base_names, ch_names, gloms_key, pn_cells, steer_names = brain._cuda_motor_groups
     backend = cuda if getattr(brain, "cuda", False) else metal
     means = backend.group_means(ptr, idx, brain.rate, brain.spikes).cpu().numpy()
     brain._cuda_spike_total = ((brain.step_count, brain.t, brain.spikes._version), means[:, -1].copy())
@@ -286,6 +356,7 @@ def _read_cuda_motor(brain, groups, wings):
     row0 = means[0] if b1 else None
     n_base = len(base_names)
     n_ch = len(ch_names)
+    n_gl = len(gloms_key)
     if b1:
         values = {name: float(row0[i]) for i, name in enumerate(base_names)}
         values["lh_odour"] = {ch: float(row0[n_base + i]) for i, ch in enumerate(ch_names)}
@@ -295,4 +366,13 @@ def _read_cuda_motor(brain, groups, wings):
         values["lh_odour"] = {ch: means[:, n_base + i].copy() for i, ch in enumerate(ch_names)}
         values["pn_glomeruli"] = {g: means[:, n_base + n_ch + i].copy() for i, g in enumerate(gloms_key)}
     values["pn_glom_cells"] = dict(pn_cells)
-    return MotorRates(**values, time_ms=brain.t)
+    mr = MotorRates(**values, time_ms=brain.t)
+    if steering is None:
+        return mr
+    off = n_base + n_ch + n_gl
+    n_st = len(steer_names)
+    if b1:
+        st_out = {t: (float(row0[off + i]), float(row0[off + n_st + i])) for i, t in enumerate(steer_names)}
+    else:
+        st_out = {t: (means[:, off + i].copy(), means[:, off + n_st + i].copy()) for i, t in enumerate(steer_names)}
+    return mr, st_out

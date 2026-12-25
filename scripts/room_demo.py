@@ -24,7 +24,7 @@ import numpy as np
 import torch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from flyverse import air, body, brain, brainmap, optic, programs, surfaces, world  # noqa: E402
+from flyverse import air, body, brain, brainmap, motor as motor_mod, optic, programs, surfaces, world  # noqa: E402
 from flyverse.fly import FlyBrain  # noqa: E402
 from flyverse.room_ui import RoomUI, Layout, DEFAULT_SIZE, canvas_size, fit_transform  # noqa: E402
 
@@ -90,7 +90,7 @@ class Sim:
                  sensory_cuda_graphs=None, program="none", escape_gating=False, dt_by_module=None, prune_frozen=True,
                  fruit_set="all", fence=False,
                  cuda_kernels=None, event_driven=None, cuda_sparse="torch", cuda_compact=True, receptor_model="default",
-                 preset="raw", instruments=None, gf_threshold=None):
+                 preset="raw", instruments=None, gf_threshold=None, biophysical=False):
         if gf_threshold is not None and (not np.isfinite(gf_threshold) or gf_threshold < 0):
             raise ValueError("gf_threshold must be finite and nonnegative (Hz)")
         t0 = time.time()
@@ -102,14 +102,17 @@ class Sim:
         lif_kw = dict(dt=brain_dt, weight_dtype=weight_dtype, dt_by_module=dt_by_module, prune_frozen=prune_frozen, event_driven=event_driven)
         if receptor_model != "default":          # 'off' = the presynaptic-sign rule; otherwise a receptor model name (docs/NT_INTEGRATION.md)
             lif_kw["receptor_model"] = None if receptor_model == "off" else receptor_model
-        self.fb = FlyBrain(seed=seed, lif_params=brain.LIFParams(**lif_kw),
+        lif_params = brain.LIFParams.biophysical(**lif_kw) if biophysical else brain.LIFParams(**lif_kw)
+        self.biophysical = bool(biophysical)
+        self.fb = FlyBrain(seed=seed, lif_params=lif_params,
                            optic_params=optic.OpticParams(dt_ms=optic_dt), cuda_graphs=cuda_graphs, cuda_kernels=cuda_kernels,
                            cuda_sparse=cuda_sparse, cuda_compact=cuda_compact, preset=preset, instruments=instruments)
         self.c, self.r, self.optic, self.brain = self.fb.c, self.fb.retina, self.fb.optic, self.fb.brain
         if (self.brain.cuda or self.brain.metal) and self.optic is not None:
             self.optic.diagnostics = False  # the UI samples contrast only when drawing
         self.groups, self.wings = self.fb.groups, self.fb.wings
-        self.loco = body.Locomotion()
+        self.steering = motor_mod.steering_groups(self.c, allow_missing_vnc=True) if biophysical else None
+        self.loco = body.Locomotion(use_steering_pool=biophysical)
         self.flight = body.Flight()
         if gf_threshold is not None:
             self.flight.gf_hz = float(gf_threshold)
@@ -306,8 +309,11 @@ class Sim:
                                   airborne=self.fly.airborne,
                                   feeding=bool(self.tasting) and not self.metabolism.sated)
         self.fb.step(FRAME_MS)
-        motor = self.fb.motor()
-        self.cmd = self.loco.readout(motor, dt_s=FRAME_MS / 1000)
+        if self.steering is not None:
+            motor, steer = motor_mod.read_motor_and_steering(self.brain, self.groups, self.wings, self.steering)
+        else:
+            motor, steer = self.fb.motor(), None
+        self.cmd = self.loco.readout(motor, dt_s=FRAME_MS / 1000, steering=steer)
         self.wcmd = self.flight.readout(motor)
         if self.program is not None:
             parts = self.program.parts if isinstance(self.program, programs.Composite) else [self.program]
@@ -381,6 +387,9 @@ def main():
     ap.add_argument("--receptor-model", default="default", choices=["default", "off", "sign", "sign+gain", "full"],
                     help="synapse-sign model: 'default' = LIFParams' own (receptor-corrected 'sign'/'abs' since session 10); 'off' = the presynaptic-sign rule "
                          "(the pre-session-10 weights); see docs/NT_INTEGRATION.md")
+    ap.add_argument("--biophysical", action="store_true",
+                    help="opt-in 2026 biophysical stack: conductance-based shunting LIF, central-brain resting excitability, "
+                         "split DA/OA/5-HT slow neuromodulation, and 5-DN hierarchical steering pool (DNa02/01/03/11/DNg13)")
     ap.add_argument("--fruit", default="all", choices=["all", "apple"], help="fruit on the table: all 19 items, or the apple alone (a single source)")
     ap.add_argument("--fence", action="store_true", help="test fixture: the fly cannot leave the table top by walking or hopping (scores foraging without the escape problem)")
     ap.add_argument("--program", default="none",
@@ -460,7 +469,7 @@ def main():
               cuda_kernels=args.cuda_kernels, event_driven=args.event_driven, cuda_sparse=args.cuda_sparse,
               cuda_compact=args.cuda_compact, receptor_model=args.receptor_model,
               sensory_cuda_graphs=args.sensory_cuda_graphs, preset=args.preset, instruments=args.instrument,
-              gf_threshold=args.gf_threshold, **fast)
+              gf_threshold=args.gf_threshold, biophysical=args.biophysical, **fast)
     if args.decoder:
         sim.load_decoder(args.decoder)
     if args.teleport:

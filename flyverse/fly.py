@@ -92,9 +92,10 @@ class FlyBrain:
         if want_optic:
             self.retina = retina.build_retina(self.c, eye_geometry)
             if self.retina.n_columns:
+                optic_slow = None if lp.conductance_based else self.slow
                 self.optic = optic_module.OpticLobe(self.c, self.retina, optic_params, device=self.device, batch=self.B,
                                            cuda_kernels=cuda_kernels, cuda_sparse=cuda_sparse,
-                                           receptor=self.receptor, receptor_gain=brain._receptor_gain(lp), slow=self.slow,
+                                           receptor=self.receptor, receptor_gain=brain._receptor_gain(lp), slow=optic_slow,
                                            surrogate_grad=lp.surrogate_grad)
                 self.optic.relax()
                 self.brain.freeze(self.optic.rate_idx)
@@ -790,10 +791,14 @@ class FlyBrain:
 
     def state_dict(self):
         b, o = self.brain, self.optic
+        brain_state = {k: getattr(b, k).detach().cpu().clone() for k in self.BRAIN_TENSORS}
+        if b.p.conductance_based:
+            brain_state["g_exc"] = b.g_exc.detach().cpu().clone()
+            brain_state["g_inh"] = b.g_inh.detach().cpu().clone()
         return {"version": 1, "body_ids": self.c.neurons.bodyId.to_numpy().copy(),
                 "preset": self.preset, "instruments": self.instrument_records(),
                 "lif_params": asdict(b.p), "optic_params": asdict(o.p) if o is not None else None,
-                "brain": {k: getattr(b, k).detach().cpu().clone() for k in self.BRAIN_TENSORS},
+                "brain": brain_state,
                 "clock_multipliers": b._kvec.copy() if b._kvec is not None else None,
                 "clock_accumulators": {k:v.detach().cpu().clone() for k,v in b._acc.items()},
                 "brain_scalars": {k: getattr(b, k) for k in ("buf_pos", "t", "step_count", "_poisson_on")},
@@ -816,7 +821,10 @@ class FlyBrain:
             raise ValueError("state version/connectome does not match")
         if state.get("connectome_extension") != self.c._extension:
             raise ValueError("state synthetic graph extension does not match")
-        lif_state = {"surrogate_grad": False, **state["lif_params"]}
+        lif_defaults = {"surrogate_grad": False, "conductance_based": False, "e_exc_mv": 0.0, "e_inh_mv": -60.0,
+                        "inh_df_mv": 14.5, "bg_drive_mv": 0.0, "bg_noise_mv": 0.0, "bg_scope": "all",
+                        "oa_gain_scale": 0.15, "mono_clip_mv": 4.0}
+        lif_state = {**lif_defaults, **state["lif_params"]}
         if lif_state != asdict(self.brain.p) or state["optic_params"] != (asdict(self.optic.p) if self.optic is not None else None):
             raise ValueError("state simulation parameters do not match")
         extension_state = state.get("extensions")
