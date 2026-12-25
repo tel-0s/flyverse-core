@@ -54,6 +54,7 @@ def main():
         wd, _ = world.make_room()
         wd.device = fb.device
         dirs, ray_weights = fb.retina.ray_directions()
+        dirs = torch.as_tensor(np.ascontiguousarray(dirs, dtype=np.float32), device=wd.device, dtype=torch.float32)
         ray_weights = torch.as_tensor(ray_weights, device=wd.device, dtype=torch.float32)
     measurements = {key: [] for key in ("sensory_ms", "step_ms", "motor_ms", "total_ms")}
     startup = time.perf_counter()
@@ -65,10 +66,7 @@ def main():
             warmup_ms = (t0 - startup) * 1000
         if wd is not None:
             pose.heading = frame * .005
-            directions = pose.body_to_world(dirs.reshape(-1, 3))
-            origin = np.broadcast_to(pose.eye_pos, directions.shape).copy()
-            rad = wd.trace(torch.as_tensor(origin, dtype=torch.float32), torch.as_tensor(directions, dtype=torch.float32))
-            rad = (rad.reshape(dirs.shape[0], dirs.shape[1], 4) * ray_weights[None, :, None]).sum(1)
+            rad = wd.trace_retina(dirs, ray_weights, pose.eye_pos, pose.forward, pose.left, pose.up)
             fb.vision(rad)
         if "smell" in fb.available_senses:
             fb.smell({"DM1":.2, "VA2":.1}, {"DM1":.1, "VA2":.05})

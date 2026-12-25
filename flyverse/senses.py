@@ -7,10 +7,28 @@ import pandas as pd
 
 
 def laterality(c, pre_idx, post_idx_L, post_idx_R):
-    Wabs = abs(c.W).tocsr()
-    sL = np.asarray(Wabs[post_idx_L][:, pre_idx].sum(axis=0)).ravel()
-    sR = np.asarray(Wabs[post_idx_R][:, pre_idx].sum(axis=0)).ravel()
-    return (sL - sR) / np.maximum(sL + sR, 1.0)
+    W = c.W.tocsr()
+    if not W.has_canonical_format:
+        W = W.copy(); W.sum_duplicates()
+    pre_idx = np.asarray(pre_idx, dtype=np.int64)
+    if len(pre_idx) == 0:
+        return np.zeros(0, dtype=np.float64)
+    u_pre, inv = np.unique(pre_idx, return_inverse=True)
+    col_map = np.full(W.shape[1], -1, dtype=np.int64)
+    col_map[u_pre] = np.arange(len(u_pre), dtype=np.int64)
+
+    def col_sum(post_idx):
+        sub = W[post_idx]
+        if not sub.nnz:
+            return np.zeros(len(u_pre), dtype=np.float64)
+        mapped = col_map[sub.indices]
+        ok = mapped >= 0
+        if not ok.any():
+            return np.zeros(len(u_pre), dtype=np.float64)
+        return np.bincount(mapped[ok], weights=np.abs(sub.data[ok]).astype(np.float64), minlength=len(u_pre))
+
+    sL, sR = col_sum(post_idx_L), col_sum(post_idx_R)
+    return ((sL - sR) / np.maximum(sL + sR, 1.0))[inv]
 
 
 def batch_values(value, batch, name):
@@ -34,21 +52,35 @@ class Smell:
         pre = ref.index_of(c.neurons.bodyId.to_numpy()[self.orn_idx])
         lat = laterality(ref, pre, pn[side[pn] == "L"], pn[side[pn] == "R"])
         self.side = np.where(lat > side_threshold, 1, np.where(lat < -side_threshold, -1, 0))
+        self._is_left = self.side[None] > 0
+        self._is_right = self.side[None] < 0
+        self._glom_idx: dict[str, np.ndarray] = {}
+        if len(self.glom):
+            order = np.argsort(self.glom, kind="stable")
+            sorted_g = self.glom[order]
+            names, starts = np.unique(sorted_g, return_index=True)
+            groups = np.split(order, starts[1:])
+            self._glom_idx = {str(n): grp for n, grp in zip(names, groups)}
 
     def rates(self, cL: dict, cR: dict, batch=1):
         """Concentrations keyed by glomerulus; omitted keys mean zero concentration."""
+        n_orn = len(self.orn_idx)
+        glom_idx = self._glom_idx
+
         def expand(values):
             if not isinstance(values, dict):
                 raise TypeError("concentrations must be dictionaries keyed by glomerulus")
-            result = np.zeros((batch, len(self.orn_idx)))
+            result = np.zeros((batch, n_orn))
             for name, value in values.items():
                 v = batch_values(value, batch, name)
                 if np.any(v < 0):
                     raise ValueError("concentrations must be nonnegative")
-                result[:, self.glom == name] = v[:, None]
+                idx = glom_idx.get(name)
+                if idx is not None:
+                    result[:, idx] = v[:, None]
             return result
         left, right = expand(cL), expand(cR)
-        concentration = np.where(self.side[None] > 0, left, np.where(self.side[None] < 0, right, .5 * (left + right)))
+        concentration = np.where(self._is_left, left, np.where(self._is_right, right, .5 * (left + right)))
         return self.base_hz + self.max_hz * concentration / (concentration + self.half_conc)
 
 

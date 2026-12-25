@@ -106,7 +106,7 @@ class Sim:
                            optic_params=optic.OpticParams(dt_ms=optic_dt), cuda_graphs=cuda_graphs, cuda_kernels=cuda_kernels,
                            cuda_sparse=cuda_sparse, cuda_compact=cuda_compact, preset=preset, instruments=instruments)
         self.c, self.r, self.optic, self.brain = self.fb.c, self.fb.retina, self.fb.optic, self.fb.brain
-        if self.brain.cuda and self.optic is not None:
+        if (self.brain.cuda or self.brain.metal) and self.optic is not None:
             self.optic.diagnostics = False  # the UI samples contrast only when drawing
         self.groups, self.wings = self.fb.groups, self.fb.wings
         self.loco = body.Locomotion()
@@ -126,6 +126,7 @@ class Sim:
         self.loom_idx = len(self.world.spheres) - 1
         self.loom_t = -1.0
         self.dirs_b, self.wts = self.r.ray_directions()
+        self.dirs_b_t = torch.from_numpy(np.ascontiguousarray(self.dirs_b, dtype=np.float32)).to(self.world.device)
         self.wts_t = torch.from_numpy(self.wts).float().to(self.world.device)
         # air: wind + a plume from every fruit; smelled bilaterally by the antennae, wind felt by the
         # Johnston's organ (flyverse/air.py)
@@ -156,12 +157,9 @@ class Sim:
         self.fly.ground_time = -3.0                      # a jump cut is a loom to the model: no escape for 3 s (UI convenience)
 
     def column_radiance(self):
-        d = self.fly.body_to_world(self.dirs_b.reshape(-1, 3))
-        o = np.broadcast_to(self.fly.eye_pos, d.shape)
-        rad = self.world.trace(torch.from_numpy(np.ascontiguousarray(o)).float(), torch.from_numpy(d).float(),
-                               cuda_graphs=self.sensory_cuda_graphs)
-        rad = rad.reshape(self.dirs_b.shape[0], self.dirs_b.shape[1], 4)
-        return (rad * self.wts_t[None, :, None]).sum(1)
+        return self.world.trace_retina(self.dirs_b_t, self.wts_t, self.fly.eye_pos,
+                                       self.fly.forward, self.fly.left, self.fly.up,
+                                       cuda_graphs=self.sensory_cuda_graphs)
 
     def load_decoder(self, path):
         """Walking commands from a trained linear decoder over descending-neuron rates (train_decoder.py)."""

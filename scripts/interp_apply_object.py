@@ -71,7 +71,7 @@ PATHWAY = {"L1": "ON (lamina)", "Mi1": "ON", "Tm3": "ON", "Mi4": "ON (T4 delay)"
            "TmY5a": "small-field", "TmY13": "small-field", "TmY21": "small-field", "T2": "small-field", "T2a": "small-field", "T3": "small-field",
            "Tm6": "small-field", "Tm12": "small-field", "TmY18": "small-field", "Li15": "lobula inhibitory", "Pm1": "medulla inhibitory (Pm)",
            "Pm5": "medulla inhibitory (Pm)", "Mi2": "medulla inhibitory", "Li26": "lobula inhibitory", "Li19": "lobula inhibitory",
-           "Y3": "Y (medulla-lobula)", "TmY3": "TmY", "Tm32": "Tm", "Tm5Y": "colour / small-field"}
+           "Y3": "Y (medulla-lobula)", "TmY3": "TmY", "Tm32": "Tm"}
 T4T5_ZERO = {t: 0.0 for t in ("T4a", "T4b", "T4c", "T4d", "T5a", "T5b", "T5c", "T5d")}
 
 # ----------------------------------------------------------------------------------------------- the lesion manifest

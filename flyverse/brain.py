@@ -16,9 +16,12 @@ Every method accepts per-brain values where it makes sense; with B = 1 the scala
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass
 
 import numpy as np
+import pandas as pd
+import scipy.sparse as sp
 import torch
 
 from .connectome import Connectome, ReceptorSigns, receptor_signs
@@ -299,6 +302,26 @@ def _nt_factor(c: Connectome, by_nt: dict) -> np.ndarray:
     return f
 
 
+def _regex_mask(arr, pattern: str) -> np.ndarray:
+    """Boolean mask of entries in `arr` whose string representation matches `pattern` at start (re.match)."""
+    if len(arr) == 0:
+        return np.zeros(0, dtype=bool)
+    rx = re.compile(pattern)
+    codes, uniques = pd.factorize(arr, sort=False)
+    ok = np.fromiter((rx.match(u) is not None for u in uniques), dtype=bool, count=len(uniques))
+    return ok[codes]
+
+
+def _scale_csr_rows(M: sp.csr_matrix, scale: np.ndarray, *, eliminate_zeros: bool = True) -> sp.csr_matrix:
+    """Exact CSR equivalent of `(sp.diags(scale) @ M).tocsr()`, without constructing a diagonal matrix."""
+    M = M.tocsr().copy()
+    if M.nnz:
+        M.data = M.data * np.repeat(scale, np.diff(M.indptr))
+        if eliminate_zeros:
+            M.eliminate_zeros()
+    return M
+
+
 def _shaped_weights(c: Connectome, p: LIFParams, receptor: ReceptorSigns | None = None):
     """Apply the calibrated connection rules before fan-in normalization."""
     W = c.W.tocsr().copy()                                          # always a copy: the gain loops below write into W.data
@@ -312,29 +335,33 @@ def _shaped_weights(c: Connectome, p: LIFParams, receptor: ReceptorSigns | None 
     if p.conn_cap > 0:
         W.data = np.sign(W.data) * np.minimum(np.abs(W.data), np.float32(p.conn_cap))
     path_gain = DEFAULT_PATH_GAIN if p.path_gain is None else p.path_gain
-    if path_gain:
-        import re
-        sc = c.neurons.superclass.fillna("").to_numpy()
-        Wc = W.tocoo()
-        for pre_re, post_re, f in path_gain:
-            pre_m = np.array([bool(re.match(pre_re, t)) for t in sc]); post_m = np.array([bool(re.match(post_re, t)) for t in sc])
-            Wc.data[pre_m[Wc.col] & post_m[Wc.row]] *= np.float32(f)
-        W = Wc.tocsr()
     type_path_gain = DEFAULT_TYPE_PATH_GAIN if p.type_path_gain is None else p.type_path_gain
-    if type_path_gain:
-        import re
-        ty = c.neurons.type.fillna("").to_numpy()
-        Wc = W.tocoo()
-        for pre_re, post_re, f in type_path_gain:
-            pre_m = np.array([bool(re.match(pre_re, t)) for t in ty]); post_m = np.array([bool(re.match(post_re, t)) for t in ty])
-            Wc.data[pre_m[Wc.col] & post_m[Wc.row]] *= np.float32(f)
-        W = Wc.tocsr()
-    if p.same_type_gain != 1.0:
-        types = c.neurons.type.fillna("").to_numpy()
-        Wc = W.tocoo()
-        same = (types[Wc.row] == types[Wc.col]) & (types[Wc.row] != "")
-        Wc.data[same] *= np.float32(p.same_type_gain)
-        W = Wc.tocsr()
+    if W.nnz and (path_gain or type_path_gain or p.same_type_gain != 1.0):
+        row_dtype = np.int32 if W.shape[0] < 2**31 else np.int64
+        row = np.repeat(np.arange(W.shape[0], dtype=row_dtype), np.diff(W.indptr))
+        col = W.indices
+        if path_gain:
+            sc = c.neurons.superclass.fillna("").to_numpy()
+            for pre_re, post_re, f in path_gain:
+                pre_m = _regex_mask(sc, pre_re); post_m = _regex_mask(sc, post_re)
+                W.data[pre_m[col] & post_m[row]] *= np.float32(f)
+        ty = None
+        if type_path_gain:
+            ty = c.neurons.type.fillna("").to_numpy()
+            for pre_re, post_re, f in type_path_gain:
+                pre_m = _regex_mask(ty, pre_re); post_m = _regex_mask(ty, post_re)
+                W.data[pre_m[col] & post_m[row]] *= np.float32(f)
+        if p.same_type_gain != 1.0:
+            if ty is None:
+                ty = c.neurons.type.fillna("").to_numpy()
+            codes, uniques = pd.factorize(ty, sort=False)
+            codes = codes.astype(np.int32, copy=False)
+            empty_ids = np.flatnonzero(uniques == "")
+            if len(empty_ids):
+                codes = codes.copy()
+                codes[codes == int(empty_ids[0])] = -1
+            rc = codes[row]
+            W.data[(rc >= 0) & (rc == codes[col])] *= np.float32(p.same_type_gain)
     return W
 
 
@@ -373,7 +400,7 @@ class Brain:
     def __init__(self, c: Connectome, params: LIFParams | None = None, device: str | None = None,
                  seed: int = 0, batch: int = 1, metal_kernels: bool | None = None,
                  cuda_kernels: bool | None = None, cuda_sparse: str = "torch", cuda_compact: bool = True,
-                 receptor: ReceptorSigns | None = None):
+                 receptor: ReceptorSigns | None = None, _defer_weights: bool = False):
         """metal_kernels: use the custom Metal kernels (flyverse/metal.py) for the event-driven synaptic input
         and the LIF update; None = automatically on MPS when available.
         receptor: a precomputed connectome.receptor_signs(c, ...) for LIFParams.receptor_model (computed here
@@ -418,19 +445,20 @@ class Brain:
                     ref._norm_cache[key] = np.asarray(abs(_shaped_weights(ref, p)).sum(axis=1)).ravel()
                 tot = ref._norm_cache[key][ref.index_of(c.neurons.bodyId)]
             scale = np.clip((p.input_norm_ref / np.maximum(tot, 1.0)) ** p.input_norm_alpha, 0.02, 1.0).astype(np.float32)
-            import scipy.sparse as sp
-            W = (sp.diags(scale) @ W).tocsr()
+            W = _scale_csr_rows(W, scale)
             if S is not None:
-                S = {k: (sp.diags(scale) @ Sk).tocsr() for k, Sk in S.items()}
+                S = {k: _scale_csr_rows(Sk, scale) for k, Sk in S.items()}
             self.input_scale = scale
-        W = W.copy(); W.data = W.data * np.float32(p.w_syn)
+        else:
+            W = W.copy()
+        W.data = W.data * np.float32(p.w_syn)
         if S is not None:
             S = {k: Sk.copy() for k, Sk in S.items()}
             for k, Sk in S.items():
                 Sk.data = Sk.data * np.float32(p.w_syn * self.slow.gain[k])
         self.event_driven = False if p.surrogate_grad else ((self.device.type != "cuda") if p.event_driven is None else bool(p.event_driven))
         adapt_map_early = DEFAULT_ADAPT_BY_TYPE if p.adapt_by_type is None else p.adapt_by_type
-        if adapt_map_early and cuda_kernels:
+        if adapt_map_early and (cuda_kernels or metal_kernels):
             import warnings
             warnings.warn("per-type adaptation (adapt_by_type) is not in the native LIF kernel yet; using the Torch path")
         if self._slow_on and cuda_kernels:
@@ -447,9 +475,9 @@ class Brain:
             else:
                 raise ValueError("cuda_sparse=warp requires CUDA kernels")
         self.cuda_sparse, self.cuda_compact = cuda_sparse, cuda_compact
-        self.metal = (metal.use(self.device, metal_kernels) and self.event_driven and p.weight_dtype == "float32"
-                      and not self._slow_on)
-        if metal_kernels and not self.metal:
+        self.metal = (metal.use(self.device, False if adapt_map_early else metal_kernels) and self.event_driven
+                      and p.weight_dtype == "float32" and not self._slow_on)
+        if metal_kernels and not adapt_map_early and not self.metal:
             raise ValueError("Metal kernels need the event-driven backend with float32 weights (and no slow receptor term)")
         if p.weight_dtype not in ("float32", "float16"):
             raise ValueError("weight_dtype must be float32 or float16")
@@ -458,8 +486,10 @@ class Brain:
         self._W_cpu = W
         self._W_slow_cpu = S
         self.K = 1; self._kvec = None; self._W_k = {}; self._acc = {}; self._W_slow_k = {}
-        self.set_weights(W)
-        self._set_slow_weights(S)
+        self.W = None; self.W_slow = None
+        if not _defer_weights:
+            self.set_weights(W)
+            self._set_slow_weights(S)
 
         self.gen = torch.Generator(device=self.device).manual_seed(seed)
         B, N, dev = self.B, self.n, self.device
@@ -497,20 +527,18 @@ class Brain:
         adapt_map = DEFAULT_ADAPT_BY_TYPE if p.adapt_by_type is None else p.adapt_by_type
         self.adapt_jump_vec = None
         if adapt_map:
-            import re
             types_ = c.neurons.type.fillna("").to_numpy()
             aj = np.full(N, p.adapt_jump, dtype=np.float32)
             for pat, jump in adapt_map.items():
-                aj[np.array([bool(re.match(pat, t_)) for t_ in types_])] = jump
+                aj[_regex_mask(types_, pat)] = jump
             self.adapt_jump_vec = torch.from_numpy(aj).to(dev)
             self._a_ad = math.exp(-p.dt / p.adapt_tau)
         std_map = DEFAULT_STD_U_BY_TYPE if p.std_u_by_type is None else p.std_u_by_type
         u = np.full(N, p.std_u, dtype=np.float32)
         if std_map:
-            import re
             types = c.neurons.type.fillna("").to_numpy()
             for pat, uu in std_map.items():
-                u[np.array([bool(re.match(pat, t)) for t in types])] = uu
+                u[_regex_mask(types, pat)] = uu
         self.std_u_vec = torch.from_numpy(u).to(dev)
         self._std_on = bool((u > 0).any())
         self._a_std = math.exp(-p.dt / p.std_tau) if self._std_on else 1.0
@@ -518,26 +546,32 @@ class Brain:
             self._cuda_P = torch.tensor([p.v_rest, p.v_reset, p.v_th, self._a_m, p.dt, p.t_ref, p.adapt_jump,
                                         self._a_ad, self._a_std, self._a_r, (1-self._a_r)*1000.0/p.dt],
                                        dtype=torch.float32, device=dev)
-        if self.metal:   # coefficients for metal.lif_update, see SOURCE
+        if self.metal:   # coefficients for metal.lif_update, see SOURCE (P[11] = a_s for fused pre-decay)
             self._P = torch.tensor([p.v_rest, p.v_reset, p.v_th, self._a_m, p.dt, p.t_ref, p.adapt_jump, self._a_ad,
-                                    self._a_std, self._a_r, (1 - self._a_r) * 1000.0 / p.dt], dtype=torch.float32, device=dev)
+                                    self._a_std, self._a_r, (1 - self._a_r) * 1000.0 / p.dt, self._a_s],
+                                   dtype=torch.float32, device=dev)
+            self._rnd_buf = torch.empty(B, N, dtype=torch.float32, device=dev)
 
     def set_weights(self, W) -> None:
         """Install a (post, pre) scipy sparse matrix of synaptic weights in mV (already scaled by w_syn)."""
-        import scipy.sparse as sp
         self._weights_version = getattr(self, "_weights_version", 0) + 1
         if self.event_driven:
-            Wc = sp.csc_matrix(W); Wc.sum_duplicates(); Wc.sort_indices()   # pre-major: outputs of each neuron
+            Wc = sp.csc_matrix(W)
+            if not Wc.has_canonical_format:
+                Wc.sum_duplicates()
+            if not Wc.has_sorted_indices:
+                Wc.sort_indices()
             self.W = None
-            itype = torch.int32 if self.metal or self.cuda else torch.int64
-            if self.cuda and max(*Wc.shape, Wc.nnz) >= 2**31:
-                raise ValueError("CUDA events require 32-bit dimensions and indices")
-            self._out_ptr = torch.from_numpy(Wc.indptr.astype(np.int64)).to(self.device, itype)
-            self._out_post = torch.from_numpy(Wc.indices.astype(np.int64)).to(self.device, itype)
+            use32 = self.metal or self.cuda
+            if use32 and max(*Wc.shape, Wc.nnz) >= 2**31:
+                raise ValueError("GPU events require 32-bit dimensions and indices")
+            np_itype = np.int32 if use32 else np.int64
+            self._out_ptr = torch.from_numpy(Wc.indptr.astype(np_itype, copy=False)).to(self.device)
+            self._out_post = torch.from_numpy(Wc.indices.astype(np_itype, copy=False)).to(self.device)
             dtype = torch.float16 if self.p.weight_dtype == "float16" else torch.float32
-            self._out_w = torch.from_numpy(Wc.data.astype(np.float32)).to(self.device, dtype)
-            self._out_pre = (torch.as_tensor(np.flatnonzero(np.diff(Wc.indptr)), device=self.device, dtype=torch.int32)
-                             if self.cuda and self.cuda_compact else None)
+            self._out_w = torch.from_numpy(Wc.data.astype(np.float32, copy=False)).to(self.device, dtype)
+            self._out_pre = (torch.as_tensor(np.flatnonzero(np.diff(Wc.indptr)).astype(np.int32), device=self.device)
+                             if (self.cuda or self.metal) and self.cuda_compact else None)
         else:
             dtype = torch.float16 if self.p.weight_dtype == "float16" else torch.float32
             self.W = self._sparse(W, dtype)
@@ -601,15 +635,29 @@ class Brain:
 
     def prune(self, idx) -> None:
         """Drop every synapse from and onto neurons `idx` (frozen rate units) from the LIF matrix."""
-        import scipy.sparse as sp
-        keep = np.ones(self.n, np.float32); keep[np.asarray(idx)] = 0.0
-        W = (sp.diags(keep) @ self._W_cpu @ sp.diags(keep)).tocsr(); W.eliminate_zeros()
+        keep = np.ones(self.n, dtype=bool); keep[np.asarray(idx)] = False
+
+        def filter_csr(M: sp.csr_matrix) -> sp.csr_matrix:
+            M = M.tocsr()
+            if not M.nnz:
+                return M.copy()
+            row_dtype = np.int32 if M.shape[0] < 2**31 else np.int64
+            row = np.repeat(np.arange(M.shape[0], dtype=row_dtype), np.diff(M.indptr))
+            sel = keep[row] & keep[M.indices] & (M.data != 0)
+            counts = np.bincount(row[sel], minlength=M.shape[0])
+            indptr = np.empty(M.shape[0] + 1, dtype=M.indptr.dtype)
+            indptr[0] = 0
+            np.cumsum(counts, out=indptr[1:])
+            out = sp.csr_matrix((M.data[sel].copy(), M.indices[sel].copy(), indptr), shape=M.shape)
+            out._has_sorted_indices = M.has_sorted_indices
+            out._has_canonical_format = M.has_canonical_format
+            return out
+
+        W = filter_csr(self._W_cpu)
         self._W_cpu = W
         self.set_weights(W)
         if self._W_slow_cpu is not None:
-            S = {}
-            for k, Sk in self._W_slow_cpu.items():
-                Sk = (sp.diags(keep) @ Sk @ sp.diags(keep)).tocsr(); Sk.eliminate_zeros(); S[k] = Sk
+            S = {k: filter_csr(Sk) for k, Sk in self._W_slow_cpu.items()}
             self._W_slow_cpu = S
             self._set_slow_weights(S)
         if self._kvec is not None:
@@ -632,7 +680,8 @@ class Brain:
         for ph in range(self.K):
             u = torch.from_numpy(((ph % k) == 0).astype(np.float32)).to(dev)
             one = torch.ones_like(u)
-            coef = lambda tau: torch.where(u > 0, torch.exp(-p.dt * kt / tau), one)
+            def coef(tau, u=u, one=one):
+                return torch.where(u > 0, torch.exp(-p.dt * kt / tau), one)
             self._phase.append({"u": u, "a_m": coef(p.tau_m), "a_s": coef(p.tau_syn), "a_r": coef(p.rate_tau),
                                 "a_slow": [coef(self.slow.tau[k]) for k in self.slow_classes],
                                 "a_ad": coef(p.adapt_tau) if p.adapt_jump > 0 else torch.zeros_like(u),
@@ -671,7 +720,8 @@ class Brain:
             self._matmul_add(self.W, x)
             return
         if self.metal:
-            metal.event_scatter(self._out_ptr, self._out_post, self._out_w, x, self.g)
+            metal.event_scatter(self._out_ptr, self._out_post, self._out_w, x, self.g,
+                                self._out_pre if self.cuda_compact else None)
             return
         if self.cuda:
             cuda.event_scatter(self._out_ptr, self._out_post, self._out_w, x, self.g, self._out_pre)
@@ -693,6 +743,8 @@ class Brain:
 
     # ------------------------------------------------------------------ input helpers
     def _idx(self, idx) -> torch.Tensor:
+        if isinstance(idx, np.ndarray) and not idx.flags.writeable:
+            idx = idx.copy()
         return torch.as_tensor(idx, device=self.device, dtype=torch.long)
 
     def set_drive(self, idx, mv) -> None:
@@ -882,15 +934,20 @@ class Brain:
 
     @torch.no_grad()
     def _step_metal(self, n_steps: int) -> None:
-        """The step loop as three launches: synaptic scatter, Poisson draws (torch generator), fused update."""
+        """The step loop as Metal launches: compacted scatter, Poisson draws, fused update + next-step g pre-decay."""
         p = self.p
         flags = (1 if self._poisson_on else 0) | (2 if self._std_on else 0) | (4 if self.record_activity else 0) | (8 if p.adapt_jump > 0 else 0)
-        for _ in range(n_steps):
-            self.g.mul_(self._a_s)
+        for step_i in range(n_steps):
+            if step_i == 0:
+                metal.decay_g(self.g, self._a_s)
             self._add_synaptic_input(self.spike_buf[self.buf_pos])
-            rnd = torch.rand(self.v.shape, generator=self.gen, device=self.device) if self._poisson_on else self.poisson_p
+            if self._poisson_on:
+                rnd = torch.rand(self.v.shape, generator=self.gen, out=self._rnd_buf)
+            else:
+                rnd = self.poisson_p
+            step_flags = flags | (16 if step_i + 1 < n_steps else 0)
             metal.lif_update(self.v, self.g, self.drive, self.adapt, self.refrac, self.active, self.poisson_p, rnd, self.res,
-                             self.std_u_vec, self.spikes, self.spike_buf[self.buf_pos], self.rate, self.spike_counts, self._P, flags)
+                             self.std_u_vec, self.spikes, self.spike_buf[self.buf_pos], self.rate, self.spike_counts, self._P, step_flags)
             self.buf_pos = (self.buf_pos + 1) % self.n_delay
             self.t += p.dt
             self.step_count += 1
@@ -985,7 +1042,7 @@ class Brain:
 
     def total_spikes(self):
         cached = getattr(self, "_cuda_spike_total", None)
-        if self.cuda and cached is not None and cached[0] == (self.step_count,self.t,self.spikes._version):
+        if (self.cuda or self.metal) and cached is not None and cached[0] == (self.step_count,self.t,self.spikes._version):
             value = cached[1]
             return float(value[0]) if self.B == 1 else value.copy()
         s = self.spikes.sum(dim=1)

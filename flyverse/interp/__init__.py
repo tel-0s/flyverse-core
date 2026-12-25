@@ -38,7 +38,8 @@ from .common import (Population, Recorder, Recording, Result, EffectiveWeights, 
 
 __all__ = ["common", "stubs", "tools", "tool", "HealthReadoutStub", "Population", "Recorder", "Recording", "Result",
            "EffectiveWeights", "TOOLS", "VALIDATION", "SCHEMA", "resolve", "population", "populations",
-           "effective_weights", "links", "silent_flags", "compare", "p_floor", "provenance", *TOOLS, "HealthReadout"]
+           "effective_weights", "links", "silent_flags", "compare", "p_floor", "provenance",
+           "decompose", "trace", "paths", "lesion", "atlas", "health", "ledger", "export", "HealthReadout"]
 
 
 def _todo(name: str):

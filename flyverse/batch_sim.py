@@ -153,6 +153,7 @@ class BatchSim:
         self._fruit_names = np.array([[name for name,_,_ in d["fruit"]] for d in self.infos])
         if self.r is not None:
             self.dirs_b,self.wts = self.r.ray_directions()
+            self.dirs_b_t = torch.as_tensor(np.ascontiguousarray(self.dirs_b,dtype=np.float32),dtype=torch.float32,device=self.fb.device)
             self.wts_t = torch.as_tensor(self.wts,dtype=torch.float32,device=self.fb.device)
         self._selections,self._program_pulses = {},{}
         self._row_inputs = [_RowStimulus(self,i) for i in range(self.B)]
@@ -192,13 +193,7 @@ class BatchSim:
     def column_radiance(self, pose=None):
         if self.optic is None: return None
         eye,f,left,up = frames(self.flies) if pose is None else pose
-        rotation = np.stack([f,left,up],axis=2)
-        directions = self.dirs_b.reshape(1,-1,3)@rotation.transpose(0,2,1)
-        origins = np.broadcast_to(eye[:,None],directions.shape)
-        radiance = self.world.trace(torch.from_numpy(np.ascontiguousarray(origins,dtype=np.float32)),
-                                    torch.from_numpy(np.ascontiguousarray(directions,dtype=np.float32)),
-                                    cuda_graphs=self.sensory_cuda_graphs)
-        return (radiance.reshape(self.B,*self.dirs_b.shape[:2],4)*self.wts_t[None,None,:,None]).sum(2)
+        return self.world.trace_retina(self.dirs_b_t,self.wts_t,eye,f,left,up,cuda_graphs=self.sensory_cuda_graphs)
 
     def step(self):
         dt = self.FRAME_MS/1000

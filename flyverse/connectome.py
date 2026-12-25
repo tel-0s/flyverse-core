@@ -200,51 +200,79 @@ def receptor_signs(c: "Connectome", table_path=None, net_rule: str = "class", nt
     rt = read_receptor_table(table_path) if table is None else table
     sfx = {"class": "", "abs": "_abs", "nonmda": "_nonmda"}[net_rule]
     ssfx = "_abs" if net_rule == "abs" else ""
-    coo = W.tocoo()                                   # csr -> coo keeps the stored order
-    post, pre = coo.row, coo.col
+    row_dtype = np.int32 if W.shape[0] < 2**31 else np.int64
+    post = np.repeat(np.arange(W.shape[0], dtype=row_dtype), np.diff(W.indptr))
+    pre = W.indices
     n = c.neurons
     # A graph without transmitter / type labels (the synthetic graphs of the tests) has nothing to look up: every
     # entry keeps the presynaptic sign at tier 'fallback', i.e. the weights of the model before the receptor block
     # (round 3 made the model the default, so such graphs reach this function through LIFParams()).
     labelled = "nt" in n.columns and "type" in n.columns
     nt_cats = TRANSMITTERS + ["unknown"]
-    nt_code = pd.Categorical(n.nt if labelled else pd.Series(["unknown"] * len(n), index=n.index),
-                             categories=nt_cats).codes.astype(np.int16)
-    nt_code[nt_code < 0] = len(TRANSMITTERS)
-    type_cat = pd.Categorical(n.type.fillna("") if labelled else pd.Series([""] * len(n), index=n.index))
-    type_code = type_cat.codes.astype(np.int32)
-    type_index = {t: i for i, t in enumerate(type_cat.categories)}
+    n_nt = len(nt_cats)
+    if labelled:
+        nt_arr = n.nt.to_numpy()
+        nt_map = {k: i for i, k in enumerate(TRANSMITTERS)}
+        u_nt, inv_nt = pd.factorize(nt_arr, sort=False)
+        nt_lut = np.array([nt_map.get(v, len(TRANSMITTERS)) for v in inv_nt], dtype=np.int16)
+        nt_code = np.where(u_nt >= 0, nt_lut[np.maximum(u_nt, 0)], np.int16(len(TRANSMITTERS))).astype(np.int16)
+        type_code, type_uniques = pd.factorize(n.type.fillna(""), sort=False)
+        type_code = type_code.astype(np.int32, copy=False)
+        type_index = {t: i for i, t in enumerate(type_uniques)}
+        n_types = len(type_uniques)
+    else:
+        nt_arr = None
+        nt_code = np.full(len(n), len(TRANSMITTERS), dtype=np.int16)
+        type_code = np.zeros(len(n), dtype=np.int32)
+        type_index = {"": 0}
+        n_types = 1
     gain_code = {g: i for i, g in enumerate(GAIN_CLASSES)}
     tier_code = {t: i for i, t in enumerate(RECEPTOR_TIERS)}
 
     rows = rt[~rt.malecns_type.astype(str).str.startswith("<")]
-    L = np.full((len(type_cat.categories), len(nt_cats)), -1, dtype=np.int64)
-    ti = np.array([type_index.get(t, -1) for t in rows.malecns_type], dtype=np.int64)
-    ni = np.array([TRANSMITTERS.index(x) for x in rows.transmitter], dtype=np.int64)
+    # Store 1-based row indices in a flat (n_types * n_nt) lookup table; 0 = unmatched.
+    L_flat = np.zeros(n_types * n_nt, dtype=np.int32)
+    ti = np.fromiter((type_index.get(t, -1) for t in rows.malecns_type), dtype=np.int32, count=len(rows))
+    tx_map = {x: i for i, x in enumerate(TRANSMITTERS)}
+    ni = np.fromiter((tx_map[x] for x in rows.transmitter), dtype=np.int32, count=len(rows))
     ok = ti >= 0
-    L[ti[ok], ni[ok]] = np.arange(len(rows))[ok]
-    fs = rows["fast_sign" + sfx].to_numpy(np.float32); ss = rows["slow_sign" + ssfx].to_numpy(np.float32)
-    fg = rows["fast_gain_class" + sfx].map(gain_code).fillna(0).to_numpy(np.int8)
-    sg = rows["slow_gain_class" + ssfx].map(gain_code).fillna(0).to_numpy(np.int8)
-    tr = rows.tier.map(tier_code).fillna(tier_code["class"]).to_numpy(np.int8)
+    L_flat[ti[ok] * n_nt + ni[ok]] = np.arange(1, len(rows) + 1, dtype=np.int32)[ok]
+    n_rows = len(rows)
+    fs = np.empty(n_rows + 1, dtype=np.float32); fs[0] = 0.0
+    fs[1:] = rows["fast_sign" + sfx].to_numpy(np.float32)
+    ss = np.empty(n_rows + 1, dtype=np.float32); ss[0] = 0.0
+    ss[1:] = rows["slow_sign" + ssfx].to_numpy(np.float32)
+    fg = np.empty(n_rows + 1, dtype=np.int8); fg[0] = 0
+    fg[1:] = rows["fast_gain_class" + sfx].map(gain_code).fillna(0).to_numpy(np.int8)
+    sg = np.empty(n_rows + 1, dtype=np.int8); sg[0] = 0
+    sg[1:] = rows["slow_gain_class" + ssfx].map(gain_code).fillna(0).to_numpy(np.int8)
+    tr = np.empty(n_rows + 1, dtype=np.int8); tr[0] = 0
+    tr[1:] = rows.tier.map(tier_code).fillna(tier_code["class"]).to_numpy(np.int8)
 
     pre_nt = nt_code[pre]
-    idx = L[type_code[post], pre_nt]
-    matched = idx >= 0
-    i2 = np.where(matched, idx, 0)
-    pre_sign = n.sign.to_numpy(np.float32)[pre] if "sign" in n.columns else np.sign(W.data).astype(np.float32)
-    fast_sign = np.where(matched, fs[i2], pre_sign).astype(np.float32)
-    slow_sign = np.where(matched, ss[i2], np.float32(0)).astype(np.float32)
-    fast_gain = np.where(matched, fg[i2], 0).astype(np.int8)
-    slow_gain = np.where(matched, sg[i2], 0).astype(np.int8)
-    unknown_pre = (pre_nt == len(TRANSMITTERS)) if labelled else np.zeros(len(pre), dtype=bool)
+    idx = L_flat[type_code[post] * n_nt + pre_nt]
+    matched = idx > 0
+    if "sign" in n.columns:
+        fast_sign = n.sign.to_numpy(np.float32)[pre]
+    else:
+        fast_sign = np.sign(W.data).astype(np.float32)
+    if matched.any():
+        fast_sign[matched] = fs[idx[matched]]
+    slow_sign = ss[idx]
+    fast_gain = fg[idx]
+    slow_gain = sg[idx]
     if labelled:
         # Tyramine is known but has no receptor-table column. Keep its explicit sign-zero fallback distinct from an
         # unidentified transmitter. Keyed on the value, not on the dataset name: no MaleCNS cell carries tyramine,
         # so this is a no-op there, but a synthetic extension of a MaleCNS graph that does carry it is tiered the
         # same way a female graph's cell is (connectome_backends_review nit 3).
-        unknown_pre &= n.nt.to_numpy()[pre] != "tyramine"
-    tier = np.where(matched, tr[i2], np.where(unknown_pre, tier_code["pre_unknown"], 0)).astype(np.int8)
+        node_unknown = (nt_code == len(TRANSMITTERS)) & (nt_arr != "tyramine")
+        node_unmatched_tier = np.where(node_unknown, tier_code["pre_unknown"], 0).astype(np.int8)
+        tier = node_unmatched_tier[pre]
+    else:
+        tier = np.zeros(len(pre), dtype=np.int8)
+    if matched.any():
+        tier[matched] = tr[idx[matched]]
 
     if nt_class_fallback:
         sel = rt[rt.malecns_type.astype(str).str.startswith("<nt=")].reset_index(drop=True)
@@ -604,11 +632,16 @@ class Connectome:
     def select(self, **criteria) -> np.ndarray:
         """Row indices of neurons matching all criteria. Values may be scalars, lists, or regex strings
         prefixed with '~'  e.g. select(type='~^DNa0[12]', somaSide='L')."""
+        import re
         m = np.ones(self.n, dtype=bool)
         for col, val in criteria.items():
             s = self.neurons[col]
             if isinstance(val, str) and val.startswith("~"):
-                m &= s.fillna("").astype(str).str.contains(val[1:], regex=True).to_numpy()
+                if self.n:
+                    rx = re.compile(val[1:])
+                    codes, uniques = pd.factorize(s.fillna("").astype(str), sort=False)
+                    ok = np.fromiter((rx.search(u) is not None for u in uniques), dtype=bool, count=len(uniques))
+                    m &= ok[codes]
             elif isinstance(val, (list, tuple, set, np.ndarray)):
                 m &= s.isin(list(val)).to_numpy()
             else:

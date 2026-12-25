@@ -242,33 +242,77 @@ class OpticLobe:
             W = W.copy()
             W.data = np.abs(W.data) * receptor.fast_factor(receptor_gain)     # unmatched edges: identical to W.data
         tot = c.neurons.in_syn.to_numpy()
-        Wn = (sp.diags(1.0 / np.maximum(tot, 1.0)) @ W).tocsr()      # L1: fractions of total input
-        if self.p.norm == "l2":
-            l2 = c.neurons.in_syn_l2.to_numpy()
-            Wn_ol = (sp.diags(1.0 / np.maximum(l2, 1.0)) @ W).tocsr()
-        else:
-            Wn_ol = Wn
+        inv_l1 = 1.0 / np.maximum(tot, 1.0)
+        inv_l2 = 1.0 / np.maximum(c.neurons.in_syn_l2.to_numpy(), 1.0) if (self.p.norm == "l2" or self.p.out_norm == "l2") else None
+        inv_ol = inv_l2 if self.p.norm == "l2" else inv_l1
+        inv_out = inv_l2 if self.p.out_norm == "l2" else inv_l1
+
+        def scale_rows(M: sp.csr_matrix, factors: np.ndarray) -> sp.csr_matrix:
+            M = M.tocsr().copy()
+            if M.nnz:
+                M.data = M.data * np.repeat(factors, np.diff(M.indptr))
+                M.eliminate_zeros()
+            return M
+
+        def col_slice(M: sp.csr_matrix, row: np.ndarray, col_idx: np.ndarray) -> sp.csr_matrix:
+            n_out = len(col_idx)
+            if not M.nnz or not n_out:
+                return sp.csr_matrix((M.shape[0], n_out), dtype=M.dtype)
+            cmap = np.full(M.shape[1], -1, dtype=np.int32)
+            cmap[col_idx] = np.arange(n_out, dtype=np.int32)
+            mapped = cmap[M.indices]
+            keep = mapped >= 0
+            counts = np.bincount(row[keep], minlength=M.shape[0])
+            indptr = np.empty(M.shape[0] + 1, dtype=np.int32 if int(keep.sum()) < 2**31 else np.int64)
+            indptr[0] = 0
+            np.cumsum(counts, out=indptr[1:])
+            out = sp.csr_matrix((M.data[keep].copy(), mapped[keep], indptr), shape=(M.shape[0], n_out))
+            sorted_cols = n_out <= 1 or bool((col_idx[1:] > col_idx[:-1]).all())
+            if sorted_cols and M.has_sorted_indices:
+                out._has_sorted_indices = True
+                out._has_canonical_format = M.has_canonical_format
+            else:
+                out.sort_indices()
+            return out
+
         pair_gain = DEFAULT_PAIR_GAIN if self.p.pair_gain is None else self.p.pair_gain
 
         def apply_pair_gain(M, pre_types, post_types):
-            if not pair_gain:
+            if not pair_gain or not M.nnz:
                 return M
             import re
-            M = M.tocoo()
+            import pandas as pd
+
+            def rmask(arr, pat):
+                if len(arr) == 0:
+                    return np.zeros(0, dtype=bool)
+                rx = re.compile(pat)
+                codes, uniques = pd.factorize(arr, sort=False)
+                ok = np.fromiter((rx.match(u) is not None for u in uniques), dtype=bool, count=len(uniques))
+                return ok[codes]
+
+            M = M.tocsr()
+            row = np.repeat(np.arange(M.shape[0], dtype=np.int32), np.diff(M.indptr))
+            col = M.indices
             for pre_re, post_re, f in pair_gain:
-                pre_m = np.array([bool(re.match(pre_re, t)) for t in pre_types]); post_m = np.array([bool(re.match(post_re, t)) for t in post_types])
-                sel = pre_m[M.col] & post_m[M.row]
-                M.data[sel] *= f
-            return M.tocsr()
+                pre_m = rmask(pre_types, pre_re); post_m = rmask(post_types, post_re)
+                M.data[pre_m[col] & post_m[row]] *= f
+            return M
 
         rt = types[self.rate_idx]; st = types[self.spk_idx]
-        M_rr = apply_pair_gain(Wn_ol[self.rate_idx][:, self.rate_idx], rt, rt)
-        M_rs = Wn_ol[self.rate_idx][:, self.spk_idx].tocsr()
-        M_sr = apply_pair_gain((Wn_ol if self.p.out_norm == "l2" else Wn)[self.spk_idx][:, self.rate_idx], rt, st)
+        fast_sort = self.metal or cuda_sparse == "warp"
+        W_ol = scale_rows(W[self.rate_idx], inv_ol[self.rate_idx]) if fast_sort else (sp.diags(inv_ol[self.rate_idx]) @ W[self.rate_idx]).tocsr()
+        row_ol = np.repeat(np.arange(W_ol.shape[0], dtype=np.int32), np.diff(W_ol.indptr)) if W_ol.nnz and (fast_sort or pair_gain) else np.empty(0, dtype=np.int32)
+        M_rr = apply_pair_gain(col_slice(W_ol, row_ol, self.rate_idx) if (fast_sort or pair_gain) else W_ol[:, self.rate_idx], rt, rt)
+        M_rp = col_slice(W_ol, row_ol, self.pr_idx) if fast_sort else W_ol[:, self.pr_idx]
+        M_rs = col_slice(W_ol, row_ol, self.spk_idx) if fast_sort else W_ol[:, self.spk_idx].tocsr()
+        W_out = scale_rows(W[self.spk_idx], inv_out[self.spk_idx]) if (fast_sort or pair_gain) else (sp.diags(inv_out[self.spk_idx]) @ W[self.spk_idx]).tocsr()
+        row_out = np.repeat(np.arange(W_out.shape[0], dtype=np.int32), np.diff(W_out.indptr)) if W_out.nnz and (fast_sort or pair_gain) else np.empty(0, dtype=np.int32)
+        M_sr = apply_pair_gain(col_slice(W_out, row_out, self.rate_idx) if (fast_sort or pair_gain) else W_out[:, self.rate_idx], rt, st)
         if self.p.fb_hold:                                     # spiking -> rate feedback of the matched blocks held at 0
             M_rs = self._hold_feedback(M_rs, st, rt)
         self.W_rr = _csr(M_rr, self.device, self.metal, cuda_sparse)
-        self.W_rp = _csr(Wn_ol[self.rate_idx][:, self.pr_idx], self.device, self.metal)
+        self.W_rp = _csr(M_rp, self.device, self.metal)
         self.W_rs = _csr(M_rs, self.device, self.metal)
         self.W_sr = _csr(M_sr, self.device, self.metal)
         self.rate_idx_t = torch.as_tensor(self.rate_idx, device=self.device)
@@ -336,7 +380,24 @@ class OpticLobe:
         self.delta_rate = torch.zeros(self.B, self.n_rate, device=self.device)
         self._dr = torch.zeros(self.B, self.n_rate, device=self.device)                   # metal substeps: current dr
         self._cuda_dr = self._dr   # scratch recomputed at each CUDA frame, including after restore
+        if self.metal:
+            mean_sens = np.zeros((n_col * 5, 4), dtype=np.float32)
+            if self.n_pr:
+                np.add.at(mean_sens, rows, retina.pr_sens)
+                cnt_flat = cnt.reshape(-1)
+                nz = cnt_flat > 0
+                mean_sens[nz] /= cnt_flat[nz, None]
+            self._mean_sens_t = torch.from_numpy(mean_sens).to(self.device)
+            self._pr_cell_i32 = torch.as_tensor(rows.astype(np.int32, copy=False), device=self.device)
+            self._a_pr_buf = torch.empty(self.B, self.n_pr, dtype=torch.float32, device=self.device)
+            self._y_buf = torch.empty(self.B, self.n_rate, dtype=torch.float32, device=self.device)
+            if self.W_rr._seg16 and self.B > 1:
+                b_pad = 4 if self.B <= 4 else ((self.B + 7) // 8) * 8
+                self._dr_T = torch.zeros(self.n_rate, b_pad, device=self.device)
+            else:
+                self._dr_T = None
         self.r0 = None
+        self._r0_version = None
         self.last = {}
         self.diagnostics = True
         self.contrast = torch.zeros(self.B, n_col * 5, device=self.device)
@@ -494,12 +555,23 @@ class OpticLobe:
 
     # ------------------------------------------------------------------ photoreceptors
     @torch.no_grad()
-    def photoreceptor_activity(self, col_radiance: torch.Tensor, dt_ms: float, *, intensity=None) -> torch.Tensor:
+    def photoreceptor_activity(self, col_radiance: torch.Tensor, dt_ms: float, *, intensity=None, _out=None) -> torch.Tensor:
         """col_radiance (B, n_col, 4) -> photoreceptor contrast activity (B, n_pr)."""
         p = self.p
         rad = col_radiance.to(self.device, torch.float32)
         if rad.dim() == 2:
             rad = rad[None]
+        if self.metal and intensity is None:
+            rad = rad.contiguous()
+            a_lp = float(np.exp(-dt_ms / p.tau_lp_ms)); a_ad = float(np.exp(-dt_ms / p.tau_adapt_ms))
+            a_pr = torch.empty(self.B, self.n_pr, dtype=torch.float32, device=self.device) if _out is None else _out
+            metal.optic_photoreceptor(rad, self._mean_sens_t, self.has_t.view(torch.uint8),
+                                      self._fresh.view(torch.uint8), self.I_lp, self.I_mean, self.contrast,
+                                      self._pr_cell_i32, a_pr, a_lp, a_ad, p.eps, p.contrast_clip,
+                                      self.r.n_columns)
+            if self.diagnostics:
+                self.last["contrast"] = self.contrast.view(self.B, -1, 5).cpu().numpy()
+            return a_pr
         I_pr = (rad[:, self.pr_column_t, :] * self.sens[None]).sum(-1) if intensity is None else intensity
         I = _mv(self.avg, I_pr)                                                               # (B, n_col*5)
         fresh = self._fresh[:, None]
@@ -554,6 +626,7 @@ class OpticLobe:
         """Rest state: by construction every unit sits at the operating point (kept for API symmetry)."""
         self.v.zero_()
         self.r0 = self.b_vec[None].clone()
+        self._r0_version = (self.r0, self.r0._version, self.b_vec._version)
 
     def step_frame(self, col_radiance: torch.Tensor, spk_rate_hz: torch.Tensor, frame_ms: float, *, intensity=None) -> torch.Tensor:
         if self.surrogate_grad:
@@ -566,13 +639,15 @@ class OpticLobe:
         spk_rate_hz: the brain's rate tensor, (B, N) (or (N,))."""
         if self.r0 is None:
             self.relax()
-        a_pr = self.photoreceptor_activity(col_radiance, frame_ms, intensity=intensity)
+        a_pr = self.photoreceptor_activity(col_radiance, frame_ms, intensity=intensity,
+                                           _out=self._a_pr_buf if self.metal else None)
         if spk_rate_hz.dim() == 1:
             spk_rate_hz = spk_rate_hz[None]
         s = (spk_rate_hz[:, self.spk_idx_t] / 100.0).clamp(0, 3)
         total = self._pending_ms + frame_ms
         steps = int(np.floor((total + 1e-9) / self.p.dt_ms))
         self._pending_ms = max(0.0, total - steps * self.p.dt_ms)
+        metal_dr_ready = None
         if steps:
             # Photoreceptor activity and spiking feedback are held for this frame.
             # Only the recurrent optic product changes between substeps.
@@ -589,14 +664,32 @@ class OpticLobe:
                     cuda.optic_update(self, _mv(self.W_rr, self._cuda_dr), pr_input, spk_input)
             elif self.metal:
                 p = self.p
-                metal.optic_dr(self.v, self.b_vec, self._dr)
-                for _ in range(steps):
-                    metal.optic_substep(self.v, self.adapt, self._dr, self.W_rr.matvec(self._dr), pr_input.contiguous(),
-                                        spk_input.contiguous(), self._a, self.b_vec, p.gain_rr, p.adapt_gain, self._a_ad)
+                pr_c, spk_c = pr_input.contiguous(), spk_input.contiguous()
+                if self._dr_T is not None:
+                    metal.optic_dr_T(self.v, self.b_vec, self._dr_T)
+                    for _ in range(steps):
+                        self.W_rr.matvec_T(self._dr_T, self.B, self._y_buf)
+                        metal.optic_substep_T(self.v, self.adapt, self._dr_T, self._y_buf, pr_c,
+                                              spk_c, self._a, self.b_vec, p.gain_rr, p.adapt_gain, self._a_ad)
+                else:
+                    metal.optic_dr(self.v, self.b_vec, self._dr)
+                    for _ in range(steps):
+                        self.W_rr.matvec(self._dr, out=self._y_buf)
+                        metal.optic_substep(self.v, self.adapt, self._dr, self._y_buf, pr_c,
+                                            spk_c, self._a, self.b_vec, p.gain_rr, p.adapt_gain, self._a_ad)
+                    metal_dr_ready = self._dr
             else:
                 for _ in range(steps):
                     self._substep(pr_input, spk_input)
-        torch.sub(self.rates(), self.r0, out=self.delta_rate)
+        r0_is_b = (self._r0_version is not None and self._r0_version[0] is self.r0
+                   and self._r0_version[1] == self.r0._version and self._r0_version[2] == self.b_vec._version)
+        if self.metal and r0_is_b:
+            if metal_dr_ready is not None:
+                self.delta_rate.copy_(metal_dr_ready)
+            else:
+                metal.optic_dr(self.v, self.b_vec, self.delta_rate)
+        else:
+            torch.sub(self.rates(), self.r0, out=self.delta_rate)
         dr = self.delta_rate
         drive = torch.zeros(self.B, self.c.n, device=self.device)
         drive[:, self.spk_idx_t] = (self.p.gain_out_mv * self._output(dr)).clamp(-self.p.drive_clip_mv, self.p.drive_clip_mv)

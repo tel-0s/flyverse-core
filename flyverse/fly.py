@@ -75,8 +75,13 @@ class FlyBrain:
         # the slow term's resolved spec (None unless 'full' with a non-zero class scale) is shared the same way.
         self.slow = brain._slow_spec(lp)
         self.receptor = brain._receptor(self.c, lp, with_counts=self.slow is not None)
+        want_optic = (optic is not None and self.c.has_optic_columns
+                      and len(self.c.select(type=connectome.PHOTORECEPTOR_TYPES))
+                      and len(self.c.select(superclass="ol_intrinsic")))
+        defer_weights = bool(want_optic and lp.prune_frozen)
         self.brain = brain.Brain(self.c, lp, device=device, batch=batch, seed=seed, cuda_kernels=cuda_kernels,
-                                 cuda_sparse=cuda_sparse, cuda_compact=cuda_compact, receptor=self.receptor)
+                                 cuda_sparse=cuda_sparse, cuda_compact=cuda_compact, receptor=self.receptor,
+                                 _defer_weights=defer_weights)
         self.B, self.device = self.brain.B, self.brain.device
         if cuda_graphs and (self.device.type != "cuda" or (self.brain.event_driven and not self.brain.cuda)):
             raise ValueError("CUDA graphs require CUDA and either sparse matmul or native CUDA events")
@@ -84,7 +89,7 @@ class FlyBrain:
         self._graphs = {}
         self.brain.record_activity = True
         self.retina = self.optic = None
-        if optic is not None and self.c.has_optic_columns and len(self.c.select(type=connectome.PHOTORECEPTOR_TYPES)) and len(self.c.select(superclass="ol_intrinsic")):
+        if want_optic:
             self.retina = retina.build_retina(self.c, eye_geometry)
             if self.retina.n_columns:
                 self.optic = optic_module.OpticLobe(self.c, self.retina, optic_params, device=self.device, batch=self.B,
@@ -95,6 +100,10 @@ class FlyBrain:
                 self.brain.freeze(self.optic.rate_idx)
                 if self.brain.p.prune_frozen:
                     self.brain.prune(self.optic.rate_idx)
+                    defer_weights = False
+        if defer_weights:
+            self.brain.set_weights(self.brain._W_cpu)
+            self.brain._set_slow_weights(self.brain._W_slow_cpu)
         if self.brain.p.dt_by_module:
             lab = regions.labels(self.c); k = np.ones(self.c.n, np.int64); dt = self.brain.p.dt
             for mod, dt_mod in self.brain.p.dt_by_module.items():
@@ -297,13 +306,28 @@ class FlyBrain:
 
     def vision(self, radiance):
         self._require("vision", self.optic)
-        value = torch.as_tensor(radiance, dtype=torch.float32, device=self.device)
-        if value.ndim == 2:
-            value = value[None].expand(self.B, -1, -1)
-        if value.shape != (self.B, self.retina.n_columns, 4):
-            raise ValueError(f"radiance must have shape ({self.B}, {self.retina.n_columns}, 4) or ({self.retina.n_columns}, 4)")
-        if not bool(torch.isfinite(value).all() & (value >= 0).all()):
-            raise ValueError("radiance must be finite and nonnegative")
+        if isinstance(radiance, torch.Tensor):
+            value = radiance.to(device=self.device, dtype=torch.float32)
+            if value.ndim == 2:
+                value = value[None].expand(self.B, -1, -1)
+            if value.shape != (self.B, self.retina.n_columns, 4):
+                raise ValueError(f"radiance must have shape ({self.B}, {self.retina.n_columns}, 4) or ({self.retina.n_columns}, 4)")
+            if value.numel():
+                mn, mx = torch.aminmax(value)
+                lo, hi = torch.stack((mn, mx)).cpu().tolist()
+                if not (lo >= 0.0 and math.isfinite(hi)):
+                    raise ValueError("radiance must be finite and nonnegative")
+        else:
+            arr = np.asarray(radiance, dtype=np.float32)
+            if arr.ndim == 2:
+                arr = np.broadcast_to(arr[None], (self.B, arr.shape[0], arr.shape[1]))
+            if arr.shape != (self.B, self.retina.n_columns, 4):
+                raise ValueError(f"radiance must have shape ({self.B}, {self.retina.n_columns}, 4) or ({self.retina.n_columns}, 4)")
+            if arr.size and not (np.isfinite(arr).all() and (arr >= 0).all()):
+                raise ValueError("radiance must be finite and nonnegative")
+            if not arr.flags.c_contiguous or not arr.flags.writeable:
+                arr = np.array(arr, dtype=np.float32, copy=True, order="C")
+            value = torch.as_tensor(arr, dtype=torch.float32, device=self.device)
         if self._radiance is None or self.brain.p.surrogate_grad:
             self._radiance = value.clone()
         else:
@@ -313,11 +337,15 @@ class FlyBrain:
         # Cache GPU selectors and avoid a host sync to rediscover whether inputs are on.
         if name not in self._input_indices:
             self._input_indices[name] = self.brain._idx(idx)
+        arr = np.asarray(hz, dtype=np.float32)
+        is_on = bool(np.any(arr > 0))
+        if not is_on and not self._inputs_on.get(name, True) and not self._pulses and self._extensions is None:
+            return
         ti = self._input_indices[name]
-        prob = torch.as_tensor(np.asarray(hz, dtype=np.float32), device=self.device) * (self.brain.p.dt / 1000)
+        prob = torch.as_tensor(arr, device=self.device) * (self.brain.p.dt / 1000)
         self.brain.poisson_p[:, ti] = prob
         self._base_poisson[:, ti] = prob
-        self._inputs_on[name] = bool(np.any(np.asarray(hz) > 0))
+        self._inputs_on[name] = is_on
         if self._pulses or self._extensions is not None:
             self._refresh_poisson()
         else:

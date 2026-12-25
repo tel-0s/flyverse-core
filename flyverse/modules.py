@@ -163,6 +163,9 @@ class TorchModule(FunctionModule):
                 "checkpoint_hash": checkpoint_hash(self.net.state_dict())}
 
 
+_DEFAULT_MAX_YAW = float(np.deg2rad(200))
+
+
 class MotorDecoder(TorchModule):
     """Learned MotorRates -> normalized forward/yaw; also a body program.
 
@@ -170,7 +173,7 @@ class MotorDecoder(TorchModule):
     brain. ``apply`` replaces speed/yaw while preserving other body commands.
     """
     def __init__(self, net, features=("fwd_dn", "back_dn", "turn_L", "turn_R"), *,
-                 name="motor_decoder", rate_scale=50., max_speed=.02, max_yaw=np.deg2rad(200)):
+                 name="motor_decoder", rate_scale=50., max_speed=.02, max_yaw=_DEFAULT_MAX_YAW):
         super().__init__({}, {}, net, name=name, kind="decoder", boundary="motor", output_sizes={"command": 2},
                          parameters={"features": list(features), "rate_scale": rate_scale,
                                      "max_speed": max_speed, "max_yaw": max_yaw})

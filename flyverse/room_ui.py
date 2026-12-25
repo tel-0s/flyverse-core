@@ -323,7 +323,10 @@ class RoomUI:
                   (r.x,r.bottom-15),11,DIM,width=r.w)
 
     def _mosaic(self, sim, surface, viewport, colors):
+        if viewport.w <= 0 or viewport.h <= 0:
+            return
         az, el = sim.r.col_az_el.T
+        n_col = len(az)
         key = id(sim.r), tuple(viewport)
         cache = getattr(self, "_mosaics", {})
         if key not in cache:
@@ -334,14 +337,29 @@ class RoomUI:
                         -(el-(el.max()+el.min())/2)*scale+viewport.h/2]
             radius = max(1., min(3.2, scale*1.35))
             angles = np.arange(6)*np.pi/3
-            cache[key] = (np.round(xy[:,None,:]+radius*np.c_[np.cos(angles),np.sin(angles)]).astype(int)
-                          + np.array(viewport.topleft)).tolist()
+            polys = np.round(xy[:,None,:]+radius*np.c_[np.cos(angles),np.sin(angles)]).astype(int).tolist()
+            # Pre-rasterize polygon IDs once per (retina, viewport) into a (W, H) lookup table:
+            # pixel-identical to per-frame pygame.draw.polygon but replaces ~1,466 Python draw calls with one blit.
+            id_surf = pygame.Surface((viewport.w, viewport.h), 0, 24)
+            id_surf.fill((0, 0, 0))
+            for i, poly in enumerate(polys, 1):
+                pygame.draw.polygon(id_surf, (i & 0xFF, (i >> 8) & 0xFF, (i >> 16) & 0xFF), poly)
+            raw = pygame.surfarray.array3d(id_surf)
+            lut = (raw[:, :, 0].astype(np.int32) | (raw[:, :, 1].astype(np.int32) << 8)
+                   | (raw[:, :, 2].astype(np.int32) << 16))
+            buf = pygame.Surface((viewport.w, viewport.h), 0, 24)
+            pal = np.empty((n_col + 1, 3), dtype=np.uint8)
+            pal[0] = INSET
+            cache[key] = (lut, buf, pal)
             self._mosaics = cache
-        pygame.draw.rect(surface, INSET, viewport)
-        old_clip = surface.get_clip(); surface.set_clip(viewport)
-        for poly, color in zip(cache[key], colors.tolist()):
-            pygame.draw.polygon(surface, color, poly)
-        surface.set_clip(old_clip)
+        lut, buf, pal = cache[key]
+        cols = np.asarray(colors, dtype=np.uint8)
+        n = min(len(cols), len(pal) - 1)
+        if n < len(pal) - 1:
+            pal[1:] = INSET
+        pal[1:1 + n] = cols[:n]
+        pygame.surfarray.blit_array(buf, pal[lut])
+        surface.blit(buf, viewport.topleft)
 
     def _retina(self, sim, surface):
         r = self.layout.retina

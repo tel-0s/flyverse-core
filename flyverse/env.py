@@ -74,6 +74,7 @@ class FlyRoomEnv:
         self.world.device = self.fb.device
         if self.optic is not None:
             self.dirs_b, self.wts = self.r.ray_directions()
+            self.dirs_b_t = torch.from_numpy(np.ascontiguousarray(self.dirs_b, dtype=np.float32)).to(self.world.device)
             self.wts_t = torch.from_numpy(self.wts).float().to(self.world.device)
         self.air = air.Air([(name, cen, rad / 0.02, rad) for name, cen, rad in self.info["fruit"]], air.WindParams(speed=self.p.wind_speed), seed=self.p.seed)
         n = self.c.neurons
@@ -138,20 +139,14 @@ class FlyRoomEnv:
 
     def _radiance(self) -> torch.Tensor:
         """(B, n_col, 4) per-column radiance for all flies in one trace."""
-        n_col, k, _ = self.dirs_b.shape
         cos, sin = np.cos(self.heading), np.sin(self.heading)
-        d = self.dirs_b.reshape(-1, 3)                                                  # (n_col*k, 3) body frame
-        dx = cos[:, None] * d[None, :, 0] - sin[:, None] * d[None, :, 1]
-        dy = sin[:, None] * d[None, :, 0] + cos[:, None] * d[None, :, 1]
-        dz = np.broadcast_to(d[None, :, 2], dx.shape)
-        dirs = np.stack([dx, dy, dz], axis=-1).reshape(-1, 3)                            # (B*n_col*k, 3)
-        eye = np.stack([self.x, self.y, np.full(self.B, self.z + self.eye_h)], axis=1)   # (B, 3)
-        org = np.repeat(eye, n_col * k, axis=0)
+        z0 = np.zeros(self.B)
+        eye = np.stack([self.x, self.y, np.full(self.B, self.z + self.eye_h)], axis=1)
+        fwd = np.stack([cos, sin, z0], axis=1)
+        left = np.stack([-sin, cos, z0], axis=1)
+        up = np.broadcast_to(np.array([0.0, 0.0, 1.0]), (self.B, 3))
         capture = self.p.cuda_graphs if self.p.sensory_cuda_graphs is None else self.p.sensory_cuda_graphs
-        rad = self.world.trace(torch.from_numpy(np.ascontiguousarray(org, dtype=np.float32)), torch.from_numpy(dirs.astype(np.float32)),
-                               cuda_graphs=capture)
-        rad = rad.view(self.B, n_col, k, 4)
-        return (rad * self.wts_t[None, None, :, None]).sum(2)
+        return self.world.trace_retina(self.dirs_b_t, self.wts_t, eye, fwd, left, up, cuda_graphs=capture)
 
     def _obs(self) -> np.ndarray:
         if self.p.obs in ("pn", "pn3"):

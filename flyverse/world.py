@@ -210,6 +210,22 @@ class World:
             best_id = torch.where(hit, pi + len(self.spheres) + len(self.boxes), best_id)
         return best_t, best_n, best_id
 
+    def _resolve_device(self) -> torch.device:
+        device = torch.device(self.device)
+        if device.type == "cuda" and device.index is None:
+            device = torch.device("cuda", torch.cuda.current_device())
+        elif device.type == "mps" and device.index is None:
+            device = torch.device("mps", 0)          # packed tensors report mps:0; unequal devices repacked every call
+        return device
+
+    def _ensure_packed(self) -> torch.device:
+        device = self._resolve_device()
+        shape = (len(self.spheres), len(self.boxes), len(self.planes))
+        if (not getattr(self, "_packed", False) or self._sc.device != device
+                or self._scene_shape != shape):
+            self._pack()
+        return device
+
     @torch.no_grad()
     def trace(self, origins: torch.Tensor, dirs: torch.Tensor, *, cuda_graphs: bool = False) -> torch.Tensor:
         """Radiance (M, 4) for rays from origins (M,3) along unit dirs (M,3).
@@ -218,17 +234,10 @@ class World:
         layouts are cached; additional layouts use eager execution. Results own their
         storage, so later traces (including UI cameras) do not overwrite earlier images.
         """
-        device = torch.device(self.device)
-        if device.type == "cuda" and device.index is None:
-            device = torch.device("cuda", torch.cuda.current_device())
-        elif device.type == "mps" and device.index is None:
-            device = torch.device("mps", 0)          # packed tensors report mps:0; unequal devices repacked every call
+        device = self._resolve_device()
         if cuda_graphs and device.type != "cuda":
             raise ValueError("ray-tracing CUDA graphs require a CUDA device")
-        shape = (len(self.spheres), len(self.boxes), len(self.planes))
-        if (not getattr(self, "_packed", False) or self._sc.device != device
-                or self._scene_shape != shape):
-            self._pack()
+        device = self._ensure_packed()
         o = origins.to(device, torch.float32); d = dirs.to(device, torch.float32)
         if cuda_graphs:
             return self._graph_trace(o, d)
@@ -236,6 +245,49 @@ class World:
             return metal.trace_rays(o.contiguous(), d.contiguous(), self._sc, self._sr, self._blo, self._bhi, self._pp, self._pn,
                                     self._refl, self._refl2, self._emit, self._pattern32, self._pscale, self._light, self.detail)
         return self._trace(o, d)
+
+    @torch.no_grad()
+    def trace_retina(self, dirs_b, wts, eye, fwd, left, up, *, cuda_graphs: bool = False) -> torch.Tensor:
+        """Trace and pool ommatidial rays from body-frame `dirs_b` (n_col, k, 3) and `wts` (k,).
+
+        Accepts single-fly (3,) pose vectors -> (n_col, 4) or batched (B, 3) poses -> (B, n_col, 4).
+        On Metal this uploads only 12 floats per fly and fuses ray rotation, tracing and pooling on GPU.
+        """
+        device = self._resolve_device()
+        if cuda_graphs and device.type != "cuda":
+            raise ValueError("ray-tracing CUDA graphs require a CUDA device")
+        device = self._ensure_packed()
+        eye_a = np.asarray(eye, dtype=np.float32)
+        single = eye_a.ndim == 1
+        eye_b = eye_a[None] if single else eye_a
+        fwd_b = np.atleast_2d(np.asarray(fwd, dtype=np.float32))
+        left_b = np.atleast_2d(np.asarray(left, dtype=np.float32))
+        up_b = np.atleast_2d(np.asarray(up, dtype=np.float32))
+        B = eye_b.shape[0]
+        if self._metal and not cuda_graphs:
+            dirs_t = dirs_b if (isinstance(dirs_b, torch.Tensor) and dirs_b.device == device and dirs_b.dtype == torch.float32) \
+                else torch.as_tensor(np.ascontiguousarray(dirs_b, dtype=np.float32), dtype=torch.float32, device=device)
+            wts_t = wts if (isinstance(wts, torch.Tensor) and wts.device == device and wts.dtype == torch.float32) \
+                else torch.as_tensor(np.ascontiguousarray(wts, dtype=np.float32), dtype=torch.float32, device=device)
+            pose = np.ascontiguousarray(np.concatenate([eye_b, fwd_b, left_b, up_b], axis=1), dtype=np.float32)
+            pose_t = torch.from_numpy(pose).to(device)
+            out = metal.trace_retina(pose_t, dirs_t.contiguous(), wts_t.contiguous(),
+                                     self._sc, self._sr, self._blo, self._bhi, self._pp, self._pn,
+                                     self._refl, self._refl2, self._emit, self._pattern32, self._pscale, self._light,
+                                     self._refl.shape[0], False, self.detail)
+            return out[0] if single else out
+        dirs_np = dirs_b.detach().cpu().numpy() if isinstance(dirs_b, torch.Tensor) else np.asarray(dirs_b, dtype=np.float32)
+        n_col, k, _ = dirs_np.shape
+        wts_t = wts if (isinstance(wts, torch.Tensor) and wts.device == device and wts.dtype == torch.float32) \
+            else torch.as_tensor(np.ascontiguousarray(wts, dtype=np.float32), dtype=torch.float32, device=device)
+        rot = np.stack([fwd_b, left_b, up_b], axis=2)                              # (B, 3, 3)
+        dirs_w = (dirs_np.reshape(1, -1, 3) @ rot.transpose(0, 2, 1)).reshape(-1, 3)
+        org_w = np.repeat(eye_b, n_col * k, axis=0)
+        rad = self.trace(torch.from_numpy(np.ascontiguousarray(org_w, dtype=np.float32)),
+                         torch.from_numpy(np.ascontiguousarray(dirs_w, dtype=np.float32)),
+                         cuda_graphs=cuda_graphs)
+        out = (rad.view(B, n_col, k, 4) * wts_t[None, None, :, None]).sum(2)
+        return out[0] if single else out
 
     def _graph_trace(self, o, d):
         current = torch.cuda.current_stream(o.device)
@@ -301,14 +353,30 @@ class World:
     @torch.no_grad()
     def render_camera(self, pos, forward, up, width=320, height=200, fov_deg=90.0) -> torch.Tensor:
         """Pinhole render -> (height, width, 4) radiance."""
-        pos = torch.tensor(pos, dtype=torch.float32, device=self.device)
-        f = torch.tensor(forward, dtype=torch.float32, device=self.device); f = f / f.norm()
-        u = torch.tensor(up, dtype=torch.float32, device=self.device)
+        device = self._ensure_packed()
+        if self._metal:
+            p = np.asarray(pos, dtype=np.float32).reshape(3)
+            f = np.asarray(forward, dtype=np.float32).reshape(3)
+            f = f / np.linalg.norm(f)
+            u = np.asarray(up, dtype=np.float32).reshape(3)
+            r = np.cross(f, u)
+            r = r / np.linalg.norm(r)
+            u = np.cross(r, f)
+            tan = np.float32(np.tan(np.deg2rad(fov_deg) / 2))
+            asp = np.float32(width / height)
+            cam = np.concatenate([p, f, r, u, np.array([tan, asp], dtype=np.float32)])
+            cam_t = torch.from_numpy(np.ascontiguousarray(cam, dtype=np.float32)).to(device)
+            return metal.trace_camera(cam_t, self._sc, self._sr, self._blo, self._bhi, self._pp, self._pn,
+                                      self._refl, self._refl2, self._emit, self._pattern32, self._pscale,
+                                      self._light, int(width), int(height), self.detail)
+        pos = torch.tensor(pos, dtype=torch.float32, device=device)
+        f = torch.tensor(forward, dtype=torch.float32, device=device); f = f / f.norm()
+        u = torch.tensor(up, dtype=torch.float32, device=device)
         r = torch.cross(f, u, dim=0); r = r / r.norm(); u = torch.cross(r, f, dim=0)
         asp = width / height
         tan = np.tan(np.deg2rad(fov_deg) / 2)
-        xs = torch.linspace(-tan * asp, tan * asp, width, device=self.device)
-        ys = torch.linspace(tan, -tan, height, device=self.device)
+        xs = torch.linspace(-tan * asp, tan * asp, width, device=device)
+        ys = torch.linspace(tan, -tan, height, device=device)
         gy, gx = torch.meshgrid(ys, xs, indexing="ij")
         d = f[None, None] + gx[..., None] * (-r)[None, None] + gy[..., None] * u[None, None]
         d = d / d.norm(dim=-1, keepdim=True)
@@ -363,14 +431,16 @@ def make_room(seed: int = 0, fruit_set: str = "all") -> tuple[World, dict]:
 
 def to_rgb8(rad: torch.Tensor, exposure: float = 1.0, gamma: float = 2.2) -> np.ndarray:
     """(…, 4) radiance -> uint8 RGB for humans (drops UV)."""
-    x = rad[..., [3, 2, 1]].clamp_min(0) * exposure
-    x = (x / (1 + x)) ** (1 / gamma)
-    return (x.clamp(0, 1) * 255).to(torch.uint8).cpu().numpy()
+    arr = rad.detach().float().cpu().numpy() if isinstance(rad, torch.Tensor) else np.asarray(rad, dtype=np.float32)
+    x = np.maximum(arr[..., [3, 2, 1]], 0.0) * np.float32(exposure)
+    x = np.power(x / (np.float32(1.0) + x), np.float32(1.0 / gamma))
+    return (np.clip(x, 0.0, 1.0) * np.float32(255.0)).astype(np.uint8)
 
 
 def to_fly_false_color(rad: torch.Tensor, exposure: float = 1.0, gamma: float = 2.2) -> np.ndarray:
     """(…, 4) radiance -> uint8 false-colour: UV->magenta, B->blue, G->green (what the fly channels carry)."""
-    uv, b, g = rad[..., 0], rad[..., 1], rad[..., 2]
-    x = torch.stack([uv, g, 0.5 * b + 0.5 * uv], dim=-1).clamp_min(0) * exposure
-    x = (x / (1 + x)) ** (1 / gamma)
-    return (x.clamp(0, 1) * 255).to(torch.uint8).cpu().numpy()
+    arr = rad.detach().float().cpu().numpy() if isinstance(rad, torch.Tensor) else np.asarray(rad, dtype=np.float32)
+    uv, b, g = arr[..., 0], arr[..., 1], arr[..., 2]
+    x = np.maximum(np.stack([uv, g, np.float32(0.5) * b + np.float32(0.5) * uv], axis=-1), 0.0) * np.float32(exposure)
+    x = np.power(x / (np.float32(1.0) + x), np.float32(1.0 / gamma))
+    return (np.clip(x, 0.0, 1.0) * np.float32(255.0)).astype(np.uint8)

@@ -76,7 +76,7 @@ def standard_args(description: str, *, seconds: float = 20.0) -> argparse.Argume
     """The flags every game shares. Games add their own on the returned parser."""
     ap = argparse.ArgumentParser(description=description)
     ap.add_argument("--seed", type=int, default=0, help="brain RNG seed (and the game's, unless it says otherwise)")
-    ap.add_argument("--device", default=None, help="torch device (default: cuda if available, else cpu)")
+    ap.add_argument("--device", default=None, help="torch device (default: cuda, else mps, else cpu)")
     ap.add_argument("--record", metavar="MP4", default=None, help="run headless and write the clip here")
     ap.add_argument("--seconds", type=float, default=seconds, help="brain seconds to run when recording")
     ap.add_argument("--fps", type=int, default=DEFAULT_FPS, choices=(20, 25, 50), help="clip frame rate")
@@ -97,7 +97,11 @@ def parse_size(text: str) -> tuple[int, int]:
 def pick_device(name: str | None) -> str:
     if name:
         return name
-    return "cuda" if torch.cuda.is_available() else "cpu"
+    if torch.cuda.is_available():
+        return "cuda"
+    if torch.backends.mps.is_available():
+        return "mps"
+    return "cpu"
 
 
 def build_brain(args, **kw):
@@ -336,6 +340,8 @@ class Hud:
         """Draw the fly's-eye view: one hexagon per ommatidial column at its azimuth / elevation, left eye on the
         left. `colors` is (n_col, 3) uint8 (see `eye_colors`)."""
         rect = self.pg.Rect(rect)
+        if rect.w <= 0 or rect.h <= 0:
+            return
         key = (id(eyes), tuple(rect))
         if key not in self._mosaic:
             az, el = eyes.az_el[:, 0].copy(), eyes.az_el[:, 1]
@@ -345,15 +351,34 @@ class Hud:
                 half = max(0.0, (az[R].max() - az[L].min()) / 2) + 3.0
                 az[L] += half; az[R] -= half
             scale = min((rect.w - 8) / max(np.ptp(az), 1), (rect.h - 8) / max(np.ptp(el), 1))
-            cx = -(az - (az.max() + az.min()) / 2) * scale + rect.centerx
-            cy = -(el - (el.max() + el.min()) / 2) * scale + rect.centery
+            cx = -(az - (az.max() + az.min()) / 2) * scale + rect.w / 2
+            cy = -(el - (el.max() + el.min()) / 2) * scale + rect.h / 2
             radius = max(1.5, scale * 4.6 / np.sqrt(3) * 1.02)
             ang = np.arange(6) * np.pi / 3 + np.pi / 6
-            polys = np.round(np.stack([cx, cy], 1)[:, None, :] + radius * np.c_[np.cos(ang), np.sin(ang)][None]).astype(int)
-            self._mosaic[key] = polys.tolist()
+            polys = np.round(np.stack([cx, cy], 1)[:, None, :] + radius * np.c_[np.cos(ang), np.sin(ang)][None]).astype(int).tolist()
+            id_surf = self.pg.Surface((rect.w, rect.h), 0, 24)
+            id_surf.fill((0, 0, 0))
+            for i, poly in enumerate(polys, 1):
+                self.pg.draw.polygon(id_surf, (i & 0xFF, (i >> 8) & 0xFF, (i >> 16) & 0xFF), poly)
+            raw = self.pg.surfarray.array3d(id_surf)
+            lut = (raw[:, :, 0].astype(np.int32) | (raw[:, :, 1].astype(np.int32) << 8)
+                   | (raw[:, :, 2].astype(np.int32) << 16))
+            buf = self.pg.Surface((rect.w, rect.h), 0, 24)
+            pal = np.empty((len(az) + 1, 3), dtype=np.uint8)
+            pal[0] = INSET
+            self._mosaic[key] = (lut, buf, pal)
+        lut, buf, pal = self._mosaic[key]
+        cols = np.asarray(colors, dtype=np.uint8)
+        n = min(len(cols), len(pal) - 1)
+        if n < len(pal) - 1:
+            pal[1:] = INSET
+        pal[1:1 + n] = cols[:n]
+        self.pg.surfarray.blit_array(buf, pal[lut])
         self.pg.draw.rect(surface, INSET, rect, border_radius=4)
-        for poly, c in zip(self._mosaic[key], np.asarray(colors).tolist()):
-            self.pg.draw.polygon(surface, c, poly)
+        if rect.w > 4 and rect.h > 4:
+            surface.blit(buf, (rect.x + 2, rect.y + 2), area=self.pg.Rect(2, 2, rect.w - 4, rect.h - 4))
+        else:
+            surface.blit(buf, rect.topleft)
 
     def header(self, surface, title, subtitle="", right=""):
         """The strip across the top of every game: FLYVERSE / TITLE, a subtitle, and the model on the right."""

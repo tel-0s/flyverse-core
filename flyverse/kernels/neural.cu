@@ -87,46 +87,103 @@ EXPORT int launch_optic(void** p,int n,int batch,float gr,float ga,float aad,voi
     return (int)cudaGetLastError();
 }
 
-// A fixed reduction tree for comparison with cuSPARSE; one warp per output row.
-template<typename W> __global__ void csr_product(const int* ptr,const int* idx,const W* w,
-        const float* x,float* out,int rows,int cols,int batch) {
-    int lane=threadIdx.x&31, gid=(blockIdx.x*blockDim.x+threadIdx.x)/32;
-    if(gid>=rows*batch) return;
-    int b=gid/rows,row=gid%rows;
-    float sum=0;
-    for(int e=ptr[row]+lane;e<ptr[row+1];e+=32) {
-        float xv=x[b*cols+idx[e]];
-        if(sizeof(W)==2) xv=__half2float(__float2half_rn(xv));
-        sum += (float)w[e]*xv;
+// Batch-tiled deterministic warp-per-row CSR product: shares matrix reads across up to BT batch
+// elements while preserving the exact fixed warp-shuffle reduction order per (batch, row).
+template<typename W, int BT> __global__ void csr_product_tiled(const int* ptr,const int* idx,const W* w,
+        const float* x,float* out,int rows,int cols,int batch,int n_tiles) {
+    int lane = threadIdx.x & 31;
+    int gid = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    if (gid >= rows * n_tiles) return;
+    int tile = gid / rows;
+    int row = gid - tile * rows;
+    int b0 = tile * BT;
+    int nb = batch - b0;
+    if (nb > BT) nb = BT;
+    float sum[BT];
+    #pragma unroll
+    for (int t = 0; t < BT; ++t) sum[t] = 0.0f;
+    int start = ptr[row], end = ptr[row + 1];
+    for (int e = start + lane; e < end; e += 32) {
+        int col = idx[e];
+        float wv = (float)w[e];
+        if (nb == BT) {
+            #pragma unroll
+            for (int t = 0; t < BT; ++t) {
+                float xv = x[(b0 + t) * cols + col];
+                if (sizeof(W) == 2) xv = __half2float(__float2half_rn(xv));
+                sum[t] += wv * xv;
+            }
+        } else {
+            for (int t = 0; t < nb; ++t) {
+                float xv = x[(b0 + t) * cols + col];
+                if (sizeof(W) == 2) xv = __half2float(__float2half_rn(xv));
+                sum[t] += wv * xv;
+            }
+        }
     }
-    for(int k=16;k;k/=2) sum+=__shfl_down_sync(0xffffffff,sum,k);
-    if(lane==0) out[gid]=sum;
+    #pragma unroll
+    for (int t = 0; t < BT; ++t) {
+        if (t < nb) {
+            float s = sum[t];
+            for (int k = 16; k; k >>= 1) s += __shfl_down_sync(0xffffffffu, s, k);
+            if (lane == 0) out[(b0 + t) * rows + row] = s;
+        }
+    }
+}
+template<int BT> static void launch_csr_bt(void** p,int rows,int cols,int batch,int half,cudaStream_t stream) {
+    int n_tiles = (batch + BT - 1) / BT;
+    int blocks = (rows * n_tiles + 7) / 8;
+    if (!blocks) return;
+    if (half) csr_product_tiled<__half, BT><<<blocks,256,0,stream>>>((int*)p[0],(int*)p[1],(__half*)p[2],(float*)p[3],(float*)p[4],rows,cols,batch,n_tiles);
+    else csr_product_tiled<float, BT><<<blocks,256,0,stream>>>((int*)p[0],(int*)p[1],(float*)p[2],(float*)p[3],(float*)p[4],rows,cols,batch,n_tiles);
 }
 EXPORT int launch_csr(void** p,int rows,int cols,int batch,int half,void* stream) {
-    int blocks=(rows*batch+7)/8;
-    if(blocks) {
-        if(half) csr_product<<<blocks,256,0,(cudaStream_t)stream>>>((int*)p[0],(int*)p[1],(__half*)p[2],(float*)p[3],(float*)p[4],rows,cols,batch);
-        else csr_product<<<blocks,256,0,(cudaStream_t)stream>>>((int*)p[0],(int*)p[1],(float*)p[2],(float*)p[3],(float*)p[4],rows,cols,batch);
-    }
+    if (rows <= 0 || batch <= 0) return 0;
+    cudaStream_t st = (cudaStream_t)stream;
+    if (batch == 1) launch_csr_bt<1>(p, rows, cols, batch, half, st);
+    else if (batch <= 4) launch_csr_bt<4>(p, rows, cols, batch, half, st);
+    else launch_csr_bt<8>(p, rows, cols, batch, half, st);
     return (int)cudaGetLastError();
 }
 
-// Device-only sparse activity traversal. Silent presynaptic neurons exit without visiting edges.
+// Warp-ballot compacted event scatter: one thread per (batch, active presynaptic neuron) inspects
+// x[b, pre] in a coalesced 32-lane load. Silent 32-neuron blocks exit in one ballot; for each
+// spiking neuron in the warp, all 32 lanes cooperatively scatter its outgoing CSC edges.
 template<typename W> __global__ void event_scatter(const int* ptr,const int* idx,const W* w,
-        const float* x,float* g,const int* pre_ids,int n,int batch,int count) {
-    int lane=threadIdx.x&31,gid=(blockIdx.x*blockDim.x+threadIdx.x)/32;
-    int size=count<0 ? n : count;
-    if(gid>=size*batch) return;
-    int b=gid/size,pre=count<0 ? gid%size : pre_ids[gid%size];
-    float value=x[b*n+pre]; if(value==0) return;
-    for(int e=ptr[pre]+lane;e<ptr[pre+1];e+=32) atomicAdd(g+b*n+idx[e],(float)w[e]*value);
+        const float* x,float* g,const int* pre_ids,int n,int batch,int count,int warps_per_b) {
+    int lane = threadIdx.x & 31;
+    int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int b = warp / warps_per_b;
+    if (b >= batch) return;
+    int size = count < 0 ? n : count;
+    int k = (warp - b * warps_per_b) * 32 + lane;
+    int pre = -1;
+    float value = 0.0f;
+    if (k < size) {
+        pre = count < 0 ? k : pre_ids[k];
+        value = x[b * n + pre];
+    }
+    unsigned int mask = __ballot_sync(0xffffffffu, value != 0.0f);
+    if (!mask) return;
+    float* gb = g + b * n;
+    while (mask) {
+        int src = __ffs((int)mask) - 1;
+        mask &= mask - 1u;
+        int sp = __shfl_sync(0xffffffffu, pre, src);
+        float sx = __shfl_sync(0xffffffffu, value, src);
+        int end = ptr[sp + 1];
+        for (int e = ptr[sp] + lane; e < end; e += 32) {
+            atomicAdd(gb + idx[e], (float)w[e] * sx);
+        }
+    }
 }
 EXPORT int launch_events(void** p,int n,int batch,int half,int count,void* stream) {
-    int blocks=(((count<0 ? n : count)*batch+7)/8);
-    if(blocks) {
-        if(half) event_scatter<<<blocks,256,0,(cudaStream_t)stream>>>((int*)p[0],(int*)p[1],(__half*)p[2],(float*)p[3],(float*)p[4],(int*)p[5],n,batch,count);
-        else event_scatter<<<blocks,256,0,(cudaStream_t)stream>>>((int*)p[0],(int*)p[1],(float*)p[2],(float*)p[3],(float*)p[4],(int*)p[5],n,batch,count);
-    }
+    int size = count < 0 ? n : count;
+    if (size <= 0 || batch <= 0) return 0;
+    int warps_per_b = (size + 31) / 32;
+    int blocks = (warps_per_b * batch + 7) / 8;
+    if (half) event_scatter<<<blocks,256,0,(cudaStream_t)stream>>>((int*)p[0],(int*)p[1],(__half*)p[2],(float*)p[3],(float*)p[4],(int*)p[5],n,batch,count,warps_per_b);
+    else event_scatter<<<blocks,256,0,(cudaStream_t)stream>>>((int*)p[0],(int*)p[1],(float*)p[2],(float*)p[3],(float*)p[4],(int*)p[5],n,batch,count,warps_per_b);
     return (int)cudaGetLastError();
 }
 

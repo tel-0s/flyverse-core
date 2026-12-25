@@ -9,6 +9,7 @@ import numpy as np
 import torch
 
 from .world import World, MATERIALS, INF, _NOISE_CORNERS
+from . import metal
 
 
 class BatchWorld(World):
@@ -48,11 +49,15 @@ class BatchWorld(World):
                                    ("emit",(0,)*4,torch.float32),("pattern",0,torch.long),("scale",1.,torch.float32)):
             setattr(self,"_pscale" if attr=="scale" else "_"+attr,
                     tensor([getattr(m,attr) if m else default for m in materials],dtype))
-        self._lp = tensor([w.light_pos for w in self.worlds])
-        self._lc = tensor([w.light_color for w in self.worlds])
-        self._amb = tensor([w.ambient for w in self.worlds])
+        self._lp = tensor([w.light_pos for w in self.worlds]).contiguous()
+        self._lc = tensor([w.light_color for w in self.worlds]).contiguous()
+        self._amb = tensor([w.ambient for w in self.worlds]).contiguous()
         self._row = torch.arange(self.B,device=self.device)[:,None]
         self._noise_corners = torch.tensor(_NOISE_CORNERS,device=self.device)
+        self._metal = metal.use(self.device)
+        if self._metal:
+            self._pattern32 = self._pattern.to(torch.int32).contiguous()
+            self._light = torch.cat([self._lp, self._lc, self._amb], dim=1).contiguous()
         self._trace_graphs = {}
         self._packed = True
 
@@ -84,7 +89,52 @@ class BatchWorld(World):
         if not self._packed or self._sc.device != device or self._scene_shape != self._shape():
             self._pack()
         o,d = origins.to(device,torch.float32),dirs.to(device,torch.float32)
-        return self._graph_trace(o,d) if cuda_graphs else self._trace(o,d)
+        if cuda_graphs:
+            return self._graph_trace(o,d)
+        if self._metal:
+            return metal.trace_rays_batch(o.contiguous(), d.contiguous(), self._sc, self._sr, self._blo, self._bhi,
+                                          self._pp, self._pn, self._refl, self._refl2, self._emit, self._pattern32,
+                                          self._pscale, self._light, self.stride, self.detail)
+        return self._trace(o,d)
+
+    @torch.no_grad()
+    def trace_retina(self, dirs_b, wts, eye, fwd, left, up, *, cuda_graphs=False):
+        """Trace and pool ommatidial rays across all B independent scenes -> (B, n_col, 4)."""
+        device = torch.device(self.device)
+        if device.type == "cuda" and device.index is None:
+            device = torch.device("cuda", torch.cuda.current_device())
+        elif device.type == "mps" and device.index is None:
+            device = torch.device("mps", 0)
+        self.device = device
+        if cuda_graphs and device.type != "cuda":
+            raise ValueError("ray-tracing CUDA graphs require a CUDA device")
+        if not self._packed or self._sc.device != device or self._scene_shape != self._shape():
+            self._pack()
+        eye_b = np.asarray(eye, dtype=np.float32)
+        fwd_b = np.asarray(fwd, dtype=np.float32)
+        left_b = np.asarray(left, dtype=np.float32)
+        up_b = np.asarray(up, dtype=np.float32)
+        if self._metal and not cuda_graphs:
+            dirs_t = dirs_b if (isinstance(dirs_b, torch.Tensor) and dirs_b.device == device and dirs_b.dtype == torch.float32) \
+                else torch.as_tensor(np.ascontiguousarray(dirs_b, dtype=np.float32), dtype=torch.float32, device=device)
+            wts_t = wts if (isinstance(wts, torch.Tensor) and wts.device == device and wts.dtype == torch.float32) \
+                else torch.as_tensor(np.ascontiguousarray(wts, dtype=np.float32), dtype=torch.float32, device=device)
+            pose = np.ascontiguousarray(np.concatenate([eye_b, fwd_b, left_b, up_b], axis=1), dtype=np.float32)
+            return metal.trace_retina(torch.from_numpy(pose).to(device), dirs_t.contiguous(), wts_t.contiguous(),
+                                      self._sc, self._sr, self._blo, self._bhi, self._pp, self._pn,
+                                      self._refl, self._refl2, self._emit, self._pattern32, self._pscale, self._light,
+                                      self.stride, True, self.detail)
+        dirs_np = dirs_b.detach().cpu().numpy() if isinstance(dirs_b, torch.Tensor) else np.asarray(dirs_b, dtype=np.float32)
+        n_col, k, _ = dirs_np.shape
+        wts_t = wts if (isinstance(wts, torch.Tensor) and wts.device == device and wts.dtype == torch.float32) \
+            else torch.as_tensor(np.ascontiguousarray(wts, dtype=np.float32), dtype=torch.float32, device=device)
+        rot = np.stack([fwd_b, left_b, up_b], axis=2)
+        directions = dirs_np.reshape(1, -1, 3) @ rot.transpose(0, 2, 1)
+        origins = np.broadcast_to(eye_b[:, None], directions.shape)
+        rad = self.trace(torch.from_numpy(np.ascontiguousarray(origins, dtype=np.float32)),
+                         torch.from_numpy(np.ascontiguousarray(directions, dtype=np.float32)),
+                         cuda_graphs=cuda_graphs)
+        return (rad.reshape(self.B, n_col, k, 4) * wts_t[None, None, :, None]).sum(2)
 
     def _intersect(self, o, d):
         shape = o.shape[:2]

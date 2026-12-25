@@ -204,7 +204,7 @@ def read_motor(brain, groups: MotorGroups | None = None, wings: WingGroups | Non
     """Gather every readout from one rate snapshot, including batched brains."""
     groups = groups if groups is not None else motor_groups(brain.c)
     wings = wings if wings is not None else wing_groups(brain.c)
-    if getattr(brain, "cuda", False):
+    if getattr(brain, "cuda", False) or getattr(brain, "metal", False):
         return _read_cuda_motor(brain, groups, wings)
     rates = brain.rate_np()[None] if brain.B == 1 else brain.rate.detach().cpu().numpy()
 
@@ -229,41 +229,70 @@ def read_motor(brain, groups: MotorGroups | None = None, wings: WingGroups | Non
     return MotorRates(**values, time_ms=brain.t)
 
 
+_MOTOR_FIELDS = ("fwd_dn", "back_dn", "turn_L", "turn_R", "opto_L", "opto_R", "wind_ipsi_L", "wind_ipsi_R",
+                 "wind_contra_L", "wind_contra_R", "leg_L", "leg_R", "proboscis")
+_WING_FIELDS = tuple(f.name for f in fields(WingGroups))
+
+
 def _read_cuda_motor(brain, groups, wings):
     """One small GPU reduction and one transfer; full rates stay at diagnostic cadence."""
     import torch
-    from . import cuda
-    names = ["fwd_dn", "back_dn", "turn_L", "turn_R", "opto_L", "opto_R", "wind_ipsi_L", "wind_ipsi_R",
-             "wind_contra_L", "wind_contra_R", "leg_L", "leg_R", "proboscis"]
-    indices = [getattr(groups, name) for name in names]
-    for f in fields(wings):
-        names.append(f.name); indices.append(getattr(wings, f.name))
+    from . import cuda, metal
     channels = list((groups.lh_odour or {}).items())                 # per-channel LH populations (LH_ODOUR_CHANNELS)
-    for ch, idx in channels:
-        names.append(f"lh_odour:{ch}"); indices.append(idx)
+    raw = [np.asarray(getattr(groups, name)) for name in _MOTOR_FIELDS]
+    raw += [np.asarray(getattr(wings, name)) for name in _WING_FIELDS]
+    raw += [np.asarray(idx) for _, idx in channels]
     gloms = groups.pn_names
-    indices += [groups.pn[groups.pn_glom == i] for i in range(len(gloms))]
-    # Selectors are public and may be edited by experiments. Cache the packing,
-    # not the values, and notice selector edits without transferring rates.
-    indices = [np.asarray(idx) for idx in indices]
-    if any(idx.ndim != 1 or (idx.size and (not np.issubdtype(idx.dtype,np.integer) or
-            (idx < 0).any() or (idx >= brain.n).any())) for idx in indices):
-        raise ValueError("motor groups must be vectors of connectome indices")
-    indices = [idx.astype(np.int32,copy=False) for idx in indices]
-    key = tuple(idx.tobytes() for idx in indices)
+    pn_arr = np.asarray(groups.pn)
+    pn_glom_arr = np.asarray(groups.pn_glom) if groups.pn_glom is not None else np.empty(0, dtype=np.int64)
+    gloms_key = tuple(gloms.tolist()) if len(gloms) else ()
+    # Selectors are public and may be edited by experiments. Hash raw selector bytes + shape + dtype so edits
+    # (including in-place writes) immediately rebuild the packed index table without re-splitting PN glomeruli per frame.
+    key = (tuple((a.dtype.str, a.shape, a.tobytes()) for a in raw),
+           tuple(ch for ch, _ in channels),
+           (pn_arr.dtype.str, pn_arr.shape, pn_arr.tobytes()),
+           (pn_glom_arr.dtype.str, pn_glom_arr.shape, pn_glom_arr.tobytes()),
+           gloms_key)
     cached = getattr(brain, "_cuda_motor_groups", None)
     if cached is None or cached[0] != key:
+        indices = list(raw)
+        if len(gloms):
+            if pn_glom_arr.size == pn_arr.size and (not pn_glom_arr.size or (int(pn_glom_arr.min()) >= 0 and int(pn_glom_arr.max()) < len(gloms))):
+                order = np.argsort(pn_glom_arr, kind="stable")
+                counts = np.bincount(pn_glom_arr, minlength=len(gloms))
+                pn_groups = np.split(pn_arr[order], np.cumsum(counts[:-1])) if len(gloms) > 1 else [pn_arr[order]]
+            else:
+                pn_groups = [pn_arr[pn_glom_arr == i] for i in range(len(gloms))]
+                counts = [len(g) for g in pn_groups]
+            indices.extend(pn_groups)
+            pn_cells = {name: int(counts[i]) for i, name in enumerate(gloms)}
+        else:
+            pn_cells = {}
+        if any(idx.ndim != 1 or (idx.size and (not np.issubdtype(idx.dtype, np.integer) or
+                (idx < 0).any() or (idx >= brain.n).any())) for idx in indices):
+            raise ValueError("motor groups must be vectors of connectome indices")
+        indices = [idx.astype(np.int32, copy=False) for idx in indices]
         flat = np.concatenate(indices)
-        ptr = torch.tensor(np.r_[0,np.cumsum([len(idx) for idx in indices])], device=brain.device, dtype=torch.int32)
+        ptr = torch.tensor(np.r_[0, np.cumsum([len(idx) for idx in indices])], device=brain.device, dtype=torch.int32)
         idx = torch.tensor(flat, device=brain.device, dtype=torch.int32)
-        brain._cuda_motor_groups = key, ptr, idx
-    _, ptr, idx = brain._cuda_motor_groups
-    means = cuda.group_means(ptr,idx,brain.rate,brain.spikes).cpu().numpy()
-    brain._cuda_spike_total = ((brain.step_count,brain.t,brain.spikes._version),means[:,-1].copy())
-    def value(i):
-        return float(means[0,i]) if brain.B == 1 else means[:,i].copy()
-    values = {name:value(i) for i,name in enumerate(names) if not name.startswith("lh_odour:")}
-    values["lh_odour"] = {name.split(":", 1)[1]: value(i) for i, name in enumerate(names) if name.startswith("lh_odour:")}
-    values["pn_glomeruli"] = {name:value(len(names)+i) for i,name in enumerate(gloms)}
-    values["pn_glom_cells"] = {name:len(indices[len(names)+i]) for i,name in enumerate(gloms)}
-    return MotorRates(**values,time_ms=brain.t)
+        base_names = _MOTOR_FIELDS + _WING_FIELDS
+        ch_names = tuple(ch for ch, _ in channels)
+        brain._cuda_motor_groups = (key, ptr, idx, base_names, ch_names, gloms_key, pn_cells)
+    _, ptr, idx, base_names, ch_names, gloms_key, pn_cells = brain._cuda_motor_groups
+    backend = cuda if getattr(brain, "cuda", False) else metal
+    means = backend.group_means(ptr, idx, brain.rate, brain.spikes).cpu().numpy()
+    brain._cuda_spike_total = ((brain.step_count, brain.t, brain.spikes._version), means[:, -1].copy())
+    b1 = brain.B == 1
+    row0 = means[0] if b1 else None
+    n_base = len(base_names)
+    n_ch = len(ch_names)
+    if b1:
+        values = {name: float(row0[i]) for i, name in enumerate(base_names)}
+        values["lh_odour"] = {ch: float(row0[n_base + i]) for i, ch in enumerate(ch_names)}
+        values["pn_glomeruli"] = {g: float(row0[n_base + n_ch + i]) for i, g in enumerate(gloms_key)}
+    else:
+        values = {name: means[:, i].copy() for i, name in enumerate(base_names)}
+        values["lh_odour"] = {ch: means[:, n_base + i].copy() for i, ch in enumerate(ch_names)}
+        values["pn_glomeruli"] = {g: means[:, n_base + n_ch + i].copy() for i, g in enumerate(gloms_key)}
+    values["pn_glom_cells"] = dict(pn_cells)
+    return MotorRates(**values, time_ms=brain.t)

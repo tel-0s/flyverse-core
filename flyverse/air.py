@@ -55,6 +55,9 @@ class Air:
         self.plume = plume or PlumeParams()
         self.sources = [(src[0], np.array(src[1], float), src[2]) for src in sources if src[0] in ODOURS]
         self.src_rad = np.array([(src[3] if len(src) > 3 else 0.0) for src in sources if src[0] in ODOURS], float)
+        self._src_cache_len = -1
+        self._src_arr = None
+        self._strength_arr = None
         self.rng = np.random.default_rng(seed)
         self.phase = self.rng.uniform(0, 2 * np.pi, len(self.sources))
         self.t = 0.0
@@ -92,7 +95,11 @@ class Air:
             return np.zeros((pos.shape[0], len(gl)))
         pp = self.plume
         d_hat = self.vector / max(self.wind.speed, 1e-6)
-        src = np.stack([s for _, s, _ in self.sources]); strength = np.array([st for _, _, st in self.sources])
+        if getattr(self, "_src_cache_len", -1) != len(self.sources):
+            self._src_arr = np.stack([s for _, s, _ in self.sources])
+            self._strength_arr = np.array([st for _, _, st in self.sources], dtype=float)
+            self._src_cache_len = len(self.sources)
+        src = self._src_arr; strength = self._strength_arr
         d = pos[:, None, :] - src[None, :, :]                                        # (M, S, 3)
         x = d @ d_hat                                                                  # (M, S) downwind distance
         perp = d - x[..., None] * d_hat

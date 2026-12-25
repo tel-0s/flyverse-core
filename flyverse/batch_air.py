@@ -34,19 +34,29 @@ class BatchAir:
             raise ValueError("positions must have shape (batch, samples, 3)")
         if not self.src.shape[1]:
             return np.zeros((*pos.shape[:2],len(self.gloms)))
-        def p(name): return self._param("plume",name)[:,None,None]
-        direction = self.vectors()/np.maximum(self._param("wind","speed"),1e-6)[:,None]
+        airs = self.airs
+        directions = np.array([a.direction for a in airs])
+        speed = np.array([a.wind.speed for a in airs])
+        vec = speed[:,None]*np.stack([np.cos(directions),np.sin(directions),np.zeros(self.B)],axis=1)
+        direction = vec/np.maximum(speed,1e-6)[:,None]
+        near_gain = np.array([a.plume.near_gain for a in airs])[:,None,None]
+        near_d0 = np.array([a.plume.near_d0 for a in airs])[:,None,None]
+        sigma0 = np.array([a.plume.sigma0 for a in airs])[:,None,None]
+        spread = np.array([a.plume.spread for a in airs])[:,None,None]
+        puff_depth = np.array([a.plume.puff_depth for a in airs])[:,None,None]
+        puff_period = np.array([a.plume.puff_period_s for a in airs])[:,None,None]
+        plume_gain = np.array([a.plume.plume_gain for a in airs])[:,None,None]
         delta = pos[:,:,None,:]-self.src[:,None,:,:]
         x = (delta*direction[:,None,None,:]).sum(-1)
         perp = delta-x[...,None]*direction[:,None,None,:]
         pz = np.maximum(np.abs(perp[...,2])-self.radius[:,None],0.)
         r2 = perp[...,0]**2+perp[...,1]**2+(2*pz)**2
-        conc = p("near_gain")/(1.+(np.linalg.norm(delta,axis=-1)/p("near_d0"))**2)
-        sig = np.maximum(p("sigma0"),self.radius[:,None])+p("spread")*np.maximum(x,0)
-        time = np.array([a.t for a in self.airs])[:,None,None]
-        phase = np.array([a.phase for a in self.airs])[:,None,:]
-        puff = 1.+p("puff_depth")*np.sin(2*np.pi*time/p("puff_period_s")+phase)
-        conc += np.where(x>0,p("plume_gain")*puff*(p("sigma0")/sig)**2*np.exp(-r2/(2*sig**2)),0.)
+        conc = near_gain/(1.+(np.linalg.norm(delta,axis=-1)/near_d0)**2)
+        sig = np.maximum(sigma0,self.radius[:,None])+spread*np.maximum(x,0)
+        time = np.array([a.t for a in airs])[:,None,None]
+        phase = np.array([a.phase for a in airs])[:,None,:]
+        puff = 1.+puff_depth*np.sin(2*np.pi*time/puff_period+phase)
+        conc += np.where(x>0,plume_gain*puff*(sigma0/sig)**2*np.exp(-r2/(2*sig**2)),0.)
         return (conc*self.strength[:,None])@self.weights
 
     def antennae(self, eye, left, forward, antenna_sep=.001):
