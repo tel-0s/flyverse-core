@@ -101,6 +101,7 @@ class RoomUI:
         self._nt_count = self._nt_revision = 0
         self._nt_refresh = True
         self._nt_error = None
+        self._frame_gpu = None
 
     def font(self, size=14, weight="normal"):
         key = size, weight
@@ -301,17 +302,25 @@ class RoomUI:
         self.text(surface,f"az {orbit.az:.0f}  el {orbit.el:.0f}  d {orbit.dist:.2f}m",
                   (r.x,r.bottom-15),11,DIM,width=r.w)
 
+    def _eye_cache_key(self, sim, viewport):
+        fly = sim.fly
+        return (sim.brain.t, tuple(fly.eye_pos), tuple(fly.forward), tuple(fly.up), viewport.size, sim.cam_scale,
+                tuple((s.center, s.radii) for s in sim.world.spheres))
+
     def _eye(self, sim, surface):
         r = self.layout.eye
         self.label(surface,"BODY CAM / 110°",r.topleft,TEAL)
         self.text(surface,"human RGB",(r.right,r.y),11,DIM,right=True)
         viewport = pygame.Rect(r.x,r.y+26,r.w,r.h-45)
         fly = sim.fly
-        key = (sim.brain.t,tuple(fly.eye_pos),tuple(fly.forward),tuple(fly.up),viewport.size,sim.cam_scale,
-               tuple((s.center,s.radii) for s in sim.world.spheres))
+        key = self._eye_cache_key(sim, viewport)
         if key != self._eye_key:
-            scale = max(1,sim.cam_scale)
-            image = sim.world.render_camera(fly.eye_pos,fly.forward,fly.up,max(1,viewport.w//scale),max(1,viewport.h//scale),110)
+            gpu = self._frame_gpu
+            if gpu is not None and gpu.get("eye") is not None and gpu.get("eye_key") == key:
+                image = gpu["eye"]
+            else:
+                scale = max(1,sim.cam_scale)
+                image = sim.world.render_camera(fly.eye_pos,fly.forward,fly.up,max(1,viewport.w//scale),max(1,viewport.h//scale),110)
             self._eye_image = pygame.surfarray.make_surface(np.transpose(world.to_rgb8(image,exposure=2.5),(1,0,2)))
             self._eye_key = key
         self._image(surface,self._eye_image,viewport)
@@ -371,12 +380,17 @@ class RoomUI:
             x += width+6
         modes = ("colour","contrast") if self.retina_mode=="both" else (self.retina_mode,)
         width = (r.w-12*(len(modes)-1))//len(modes)
+        gpu = self._frame_gpu
         for i, mode in enumerate(modes):
             view = pygame.Rect(r.x+i*(width+12),r.y+26,width,r.h-45)
             if mode=="colour":
-                colors = world.to_fly_false_color(sim.col_rad,exposure=2.5).astype(np.uint8)
+                rad = gpu["col_rad"] if (gpu is not None and gpu.get("col_rad") is not None) else sim.col_rad
+                colors = world.to_fly_false_color(rad,exposure=2.5).astype(np.uint8)
             else:
-                contrast = sim.optic.contrast[0].reshape(-1,5)[:,0].detach().cpu().numpy()
+                if gpu is not None and gpu.get("contrast_r16") is not None:
+                    contrast = gpu["contrast_r16"]
+                else:
+                    contrast = sim.optic.contrast[0].detach().cpu().numpy().reshape(-1,5)[:,0]
                 gray = np.clip(128+127*contrast/.5,0,255).astype(np.uint8)
                 colors = np.repeat(gray[:,None],3,axis=1)
             self._mosaic(sim,surface,view,colors)
@@ -422,15 +436,43 @@ class RoomUI:
         self.text(surface,value,(viewport.right,y),12,color,width=viewport.w*.60,right=True)
         return y+21
 
+    _REGION_NAMES = [("ol_intrinsic","optic_lobe"),("visual_projection","visual_proj"),("cb_intrinsic","central_brain"),
+                     ("descending_neuron","descending"),("vnc_intrinsic","vnc_intrinsic"),
+                     ("vnc_motor","vnc_motor"),("cb_motor","cb_motor"),("vnc_sensory","vnc_sensory")]
+
+    def _region_group_tensors(self, sim):
+        import torch
+        sc_names = [n for n, _ in self._REGION_NAMES if n != "ol_intrinsic"]
+        key = (id(sim.brain), tuple(len(sim.sc_idx[n]) for n in sc_names))
+        cached = getattr(self, "_region_groups", None)
+        if cached is None or cached[0] != key:
+            vecs = [np.asarray(sim.sc_idx[n], dtype=np.int32) for n in sc_names]
+            ptr = torch.tensor(np.r_[0, np.cumsum([len(v) for v in vecs])], device=sim.brain.device, dtype=torch.int32)
+            idx = torch.tensor(np.concatenate(vecs) if vecs else np.zeros(0, dtype=np.int32), device=sim.brain.device, dtype=torch.int32)
+            self._region_groups = (key, ptr, idx, sc_names)
+        return self._region_groups[1:]
+
     def _regions(self, sim, surface, viewport, y):
         self._rule(surface,pygame.Rect(viewport.x,y,viewport.w,22),"POPULATIONS / MEAN Hz",TEAL)
         y+=29
-        names = [("ol_intrinsic","optic_lobe"),("visual_projection","visual_proj"),("cb_intrinsic","central_brain"),
-                 ("descending_neuron","descending"),("vnc_intrinsic","vnc_intrinsic"),
-                 ("vnc_motor","vnc_motor"),("cb_motor","cb_motor"),("vnc_sensory","vnc_sensory")]
+        names = self._REGION_NAMES
+        gpu = self._frame_gpu
+        gpu_means = gpu.get("reg_means") if gpu is not None else None
+        ol_abs_mean = gpu.get("ol_abs_mean") if gpu is not None else None
+        if gpu_means is None and (getattr(sim.brain, "metal", False) or getattr(sim.brain, "cuda", False)):
+            from . import cuda, metal
+            ptr, idx, sc_names = self._region_group_tensors(sim)
+            backend = cuda if getattr(sim.brain, "cuda", False) else metal
+            vals = backend.group_means(ptr, idx, sim.brain.rate, None)[0].cpu().numpy()
+            gpu_means = {n: float(vals[i]) for i, n in enumerate(sc_names)}
         for name,label in names:
             graded = name=="ol_intrinsic"
-            value = float(sim.optic.delta_rate.abs().mean())*100 if graded else sim.brain.mean_rate(sim.sc_idx[name])
+            if graded:
+                value = (ol_abs_mean if ol_abs_mean is not None else float(sim.optic.delta_rate.abs().mean())) * 100
+            elif gpu_means is not None:
+                value = gpu_means[name]
+            else:
+                value = sim.brain.mean_rate(sim.sc_idx[name])
             self._meter(surface,pygame.Rect(viewport.x,y,viewport.w,23),label,value,"%Δ" if graded else "Hz",LILAC if graded else TEAL)
             y+=23
         self.text(surface,"optic = mean |rate change|",(viewport.x,y+3),10,DIM,width=viewport.w)
@@ -821,6 +863,90 @@ class RoomUI:
         self.text(surface,"flyverse // room",(20,18),20,SAGE,"bold")
         self.text(surface,"> loading connectome, neural backend and sensory circuits...",(20,58),13,MUTED)
 
+    def _prefetch_gpu(self, sim):
+        """Batch all per-draw GPU readouts (camera, retina radiance/contrast, region means) into one sync."""
+        is_metal = getattr(sim.brain, "metal", False)
+        is_cuda = getattr(sim.brain, "cuda", False)
+        if not (is_metal or is_cuda):
+            return None
+        import torch
+        from . import cuda, metal
+        dev = sim.brain.rate.device
+        parts = []
+        slices = {}
+        off = 0
+
+        def add(name, tensor, shape=None):
+            nonlocal off
+            flat = tensor.reshape(-1)
+            n = flat.numel()
+            parts.append(flat)
+            slices[name] = (off, off + n, shape)
+            off += n
+
+        # 1) Body cam (only if cache key changed and world renders on the same GPU)
+        r_eye = self.layout.eye
+        eye_vp = pygame.Rect(r_eye.x, r_eye.y + 26, r_eye.w, r_eye.h - 45)
+        eye_key = self._eye_cache_key(sim, eye_vp)
+        world_dev = getattr(sim.world, "device", None)
+        if eye_key != self._eye_key and world_dev is not None and torch.device(world_dev).type == dev.type:
+            fly = sim.fly
+            scale = max(1, sim.cam_scale)
+            cw, ch = max(1, eye_vp.w // scale), max(1, eye_vp.h // scale)
+            eye_t = sim.world.render_camera(fly.eye_pos, fly.forward, fly.up, cw, ch, 110)
+            if isinstance(eye_t, torch.Tensor) and eye_t.device == dev:
+                add("eye", eye_t, tuple(eye_t.shape))
+
+        # 2) Retina colour radiance + R1-R6 contrast
+        if self.retina_mode in ("both", "colour") and isinstance(sim.col_rad, torch.Tensor) and sim.col_rad.device == dev:
+            add("col_rad", sim.col_rad, tuple(sim.col_rad.shape))
+        if self.retina_mode in ("both", "contrast") and getattr(sim, "optic", None) is not None:
+            c0 = sim.optic.contrast[0]
+            if isinstance(c0, torch.Tensor) and c0.device == dev:
+                if is_metal:
+                    buf = getattr(self, "_r16_buf", None)
+                    n_col = c0.numel() // 5
+                    if buf is None or buf.numel() != n_col or buf.device != dev:
+                        buf = torch.empty(n_col, dtype=torch.float32, device=dev)
+                        self._r16_buf = buf
+                    c0_r16 = metal.extract_r16_contrast(c0.contiguous(), buf)
+                else:
+                    c0_r16 = c0.reshape(-1, 5)[:, 0].contiguous()
+                add("contrast_r16", c0_r16, (c0_r16.numel(),))
+
+        # 3) Population mean rates + optic |delta_rate| mean (when visible)
+        sc_names = None
+        if self.tab == "regions" or (self.tab == "atlas" and self.bmap is not None and self.map_mode == "activity"):
+            ptr, idx, sc_names = self._region_group_tensors(sim)
+            backend = cuda if is_cuda else metal
+            reg_t = backend.group_means(ptr, idx, sim.brain.rate, None)[0]
+            add("reg_means", reg_t, (len(sc_names),))
+            if getattr(sim, "optic", None) is not None:
+                dr = sim.optic.delta_rate
+                if is_metal:
+                    abuf = getattr(self, "_abs_buf", None)
+                    if abuf is None or abuf.device != dev:
+                        abuf = torch.empty(1, dtype=torch.float32, device=dev)
+                        self._abs_buf = abuf
+                    ol_t = metal.abs_mean(dr.contiguous(), abuf)
+                else:
+                    ol_t = dr.abs().mean().reshape(1)
+                add("ol_abs_mean", ol_t, (1,))
+
+        if not parts:
+            return None
+        packed = torch.cat(parts).detach().cpu().numpy()
+        out = {"eye_key": eye_key}
+        for name, (a, b, shape) in slices.items():
+            arr = packed[a:b]
+            if name == "reg_means":
+                out[name] = {n: float(arr[i]) for i, n in enumerate(sc_names)}
+            elif name == "ol_abs_mean":
+                out[name] = float(arr[0])
+            else:
+                out[name] = arr.reshape(shape)
+        return out
+
     def draw(self, sim, surface, orbit, paused=False, bmap=None):
         self.layout = Layout(surface.get_size())
         if bmap is not None and self.bmap is None:
@@ -829,13 +955,17 @@ class RoomUI:
         self.hits = []
         if not hasattr(sim,"col_rad"):
             sim.col_rad = sim.column_radiance()
-        surface.fill(BG)
-        self._header(sim,surface,paused)
-        self._scene(sim,surface,orbit)
-        self._eye(sim,surface)
-        self._retina(sim,surface)
-        self._trace(sim,surface)
-        self._sensory_summary(sim,surface)
-        self._inspector(sim,surface)
-        self._footer(sim,surface,paused)
-        self._overlay(surface)
+        self._frame_gpu = self._prefetch_gpu(sim)
+        try:
+            surface.fill(BG)
+            self._header(sim,surface,paused)
+            self._scene(sim,surface,orbit)
+            self._eye(sim,surface)
+            self._retina(sim,surface)
+            self._trace(sim,surface)
+            self._sensory_summary(sim,surface)
+            self._inspector(sim,surface)
+            self._footer(sim,surface,paused)
+            self._overlay(surface)
+        finally:
+            self._frame_gpu = None

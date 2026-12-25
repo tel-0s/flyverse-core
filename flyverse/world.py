@@ -8,6 +8,7 @@ x forward, y left, z up (right-handed).
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import math
 
 import numpy as np
 import torch
@@ -154,6 +155,13 @@ class World:
         if self._metal:   # flyverse/metal.py trace_rays reads these directly (move_sphere edits _sc/_sr in place)
             self._pattern32 = self._pattern.to(torch.int32)
             self._light = torch.cat([self._lp, self._lc, self._amb]).contiguous()
+        self._nonneg_scene = bool(
+            math.isfinite(self.detail) and self.detail >= 0.0
+            and all(bool(torch.isfinite(t).all() and (t >= 0).all())
+                    for t in (self._refl, self._refl2, self._emit, self._lc, self._amb))
+            and bool(torch.isfinite(self._lp).all())
+        )
+        self._valid_wts_id = None
         self._scene_shape = (len(self.spheres), len(self.boxes), len(self.planes))
         self._trace_graphs = {}
         self._packed = True
@@ -269,13 +277,25 @@ class World:
                 else torch.as_tensor(np.ascontiguousarray(dirs_b, dtype=np.float32), dtype=torch.float32, device=device)
             wts_t = wts if (isinstance(wts, torch.Tensor) and wts.device == device and wts.dtype == torch.float32) \
                 else torch.as_tensor(np.ascontiguousarray(wts, dtype=np.float32), dtype=torch.float32, device=device)
-            pose = np.ascontiguousarray(np.concatenate([eye_b, fwd_b, left_b, up_b], axis=1), dtype=np.float32)
-            pose_t = torch.from_numpy(pose).to(device)
+            pose = np.array(np.concatenate([eye_b, fwd_b, left_b, up_b], axis=1), dtype=np.float32, copy=True, order="C")
+            pose_t = getattr(self, "_pose_buf", None)
+            if pose_t is None or pose_t.shape != pose.shape or pose_t.device != device:
+                pose_t = torch.empty(pose.shape, dtype=torch.float32, device=device)
+                self._pose_buf = pose_t
+            pose_t.copy_(torch.from_numpy(pose), non_blocking=True)
             out = metal.trace_retina(pose_t, dirs_t.contiguous(), wts_t.contiguous(),
                                      self._sc, self._sr, self._blo, self._bhi, self._pp, self._pn,
                                      self._refl, self._refl2, self._emit, self._pattern32, self._pscale, self._light,
                                      self._refl.shape[0], False, self.detail)
-            return out[0] if single else out
+            res = out[0] if single else out
+            if self._nonneg_scene and np.isfinite(pose).all():
+                wkey = (id(wts_t), wts_t._version)
+                if self._valid_wts_id != wkey:
+                    if bool(torch.isfinite(wts_t).all() and (wts_t >= 0).all()):
+                        self._valid_wts_id = wkey
+                if self._valid_wts_id == wkey:
+                    res._flyverse_valid_radiance = res._version
+            return res
         dirs_np = dirs_b.detach().cpu().numpy() if isinstance(dirs_b, torch.Tensor) else np.asarray(dirs_b, dtype=np.float32)
         n_col, k, _ = dirs_np.shape
         wts_t = wts if (isinstance(wts, torch.Tensor) and wts.device == device and wts.dtype == torch.float32) \
@@ -364,8 +384,13 @@ class World:
             u = np.cross(r, f)
             tan = np.float32(np.tan(np.deg2rad(fov_deg) / 2))
             asp = np.float32(width / height)
-            cam = np.concatenate([p, f, r, u, np.array([tan, asp], dtype=np.float32)])
-            cam_t = torch.from_numpy(np.ascontiguousarray(cam, dtype=np.float32)).to(device)
+            cam = np.array(np.concatenate([p, f, r, u, np.array([tan, asp], dtype=np.float32)]),
+                           dtype=np.float32, copy=True, order="C")
+            cam_t = getattr(self, "_cam_buf", None)
+            if cam_t is None or cam_t.device != device:
+                cam_t = torch.empty(14, dtype=torch.float32, device=device)
+                self._cam_buf = cam_t
+            cam_t.copy_(torch.from_numpy(cam), non_blocking=True)
             return metal.trace_camera(cam_t, self._sc, self._sr, self._blo, self._bhi, self._pp, self._pn,
                                       self._refl, self._refl2, self._emit, self._pattern32, self._pscale,
                                       self._light, int(width), int(height), self.detail)

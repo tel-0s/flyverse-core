@@ -119,9 +119,11 @@ class Air:
     def antennae(self, eye, left, forward, antenna_sep=0.001):
         """Physical concentrations at two antennae, keyed by glomerulus, for one or B poses."""
         eye, left, forward = (np.atleast_2d(x) for x in (eye, left, forward))
-        pL = eye + left * antenna_sep / 2 + forward * 0.0005
-        pR = eye - left * antenna_sep / 2 + forward * 0.0005
-        cL, cR = self.concentration_batch(pL), self.concentration_batch(pR)
+        n = eye.shape[0]
+        off = left * (antenna_sep / 2)
+        base = eye + forward * 0.0005
+        both = self.concentration_batch(np.concatenate([base + off, base - off], axis=0))
+        cL, cR = both[:n], both[n:]
         return ({g: cL[:, i] for i, g in enumerate(self.gloms)},
                 {g: cR[:, i] for i, g in enumerate(self.gloms)})
 

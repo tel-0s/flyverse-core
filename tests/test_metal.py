@@ -63,6 +63,105 @@ class SparseTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             m.matvec(torch.zeros(2, 5, device="mps"))            # wrong width
 
+    def test_sell24_and_sell16_exact_across_tiers_splits_and_escapes(self):
+        rng = np.random.default_rng(42)
+        rows, cols = 160, 131072
+        row_ids, col_ids, vals = [], [], []
+        # Row 0: empty (zero-nnz)
+        # Row 1: short row with huge column delta (> 65536 up to 131071), |w| > 63 split, negative weights, explicit zero
+        for c, w in ((0, 5), (511, -3), (512, 70), (65535, -130), (65536, 1), (131071, -200), (1000, 0)):
+            row_ids.append(1); col_ids.append(c); vals.append(w)
+        # Row 2: medium row (400 nnz > short_max=256) with |w| > 63 and col >= 65536
+        mc = np.sort(rng.choice(cols, size=400, replace=False))
+        mw = rng.integers(-150, 151, size=400); mw[mw == 0] = 1
+        row_ids.extend([2] * 400); col_ids.extend(mc.tolist()); vals.extend(mw.tolist())
+        # Row 3: long row (1800 nnz > med_max=1536) with |w| > 63 and col >= 65536
+        lc = np.sort(rng.choice(cols, size=1800, replace=False))
+        lw = rng.integers(-120, 121, size=1800); lw[lw == 0] = -1
+        row_ids.extend([3] * 1800); col_ids.extend(lc.tolist()); vals.extend(lw.tolist())
+        # Rows 4..159: mix of short (odd & even token lengths, local & large deltas) and empty rows
+        for r in range(4, rows):
+            if r % 11 == 0:
+                continue
+            k = int(rng.integers(1, 90))
+            cs = np.sort(rng.choice(cols, size=k, replace=False))
+            ws = rng.integers(-90, 91, size=k); ws[ws == 0] = 2
+            row_ids.extend([r] * k); col_ids.extend(cs.tolist()); vals.extend(ws.tolist())
+
+        M_int = sp.csr_matrix((np.asarray(vals, dtype=np.float32), (row_ids, col_ids)), shape=(rows, cols))
+        M_int.sum_duplicates(); M_int.sort_indices()
+        rscale = rng.uniform(0.01, 0.5, size=rows).astype(np.float32)
+        M_ref = (sp.diags(rscale) @ M_int).tocsr()
+
+        x = torch.randn(1, cols, dtype=torch.float32)
+        x_mps = x.to("mps")
+        for cls in (metal.MetalSELL24, metal.MetalSELL16):
+            mat = cls(M_int, rscale, "mps")
+            for gain in (1.0, 2.5):
+                # Start from a dirty uninitialized buffer to confirm zero-nnz rows are overwritten
+                out = torch.full((1, rows), 999.0, dtype=torch.float32, device="mps")
+                y = mat.matvec(x_mps, out=out, gain=gain).cpu()
+                ref = torch.from_numpy((M_ref @ x.numpy()[0] * gain).astype(np.float32))[None]
+                torch.testing.assert_close(y, ref, rtol=1e-4, atol=1e-4)
+
+        # Verify MetalSELL16 fused substep matches PyTorch formula over 5 double-buffered substeps
+        n_sq = 128
+        rr_idx, cc_idx, vv = [], [], []
+        for r in range(n_sq):
+            if r == 0:
+                continue  # empty row must still execute substep
+            k = 30 if r > 2 else (40 if r == 1 else 60)
+            cs = np.sort(rng.choice(n_sq, size=k, replace=False))
+            ws = rng.integers(-80, 81, size=k); ws[ws == 0] = 1
+            rr_idx.extend([r] * k); cc_idx.extend(cs.tolist()); vv.extend(ws.tolist())
+        M_sq = sp.csr_matrix((np.asarray(vv, dtype=np.float32), (rr_idx, cc_idx)), shape=(n_sq, n_sq))
+        rs_sq = rng.uniform(0.02, 0.2, size=n_sq).astype(np.float32)
+        M_sq_ref = (sp.diags(rs_sq) @ M_sq).tocsr()
+        sell16 = metal.MetalSELL16(M_sq, rs_sq, "mps", short_max=35, med_max=50)
+        v0 = torch.randn(1, n_sq, device="mps") * 0.2
+        ad0 = torch.rand(1, n_sq, device="mps") * 0.1
+        pr0 = torch.randn(1, n_sq, device="mps") * 0.1
+        sp0 = torch.randn(1, n_sq, device="mps") * 0.05
+        a_v = torch.rand(n_sq, device="mps") * 0.8 + 0.1
+        b_v = (torch.rand(n_sq, device="mps") > 0.3).float() * 0.5
+        vm, adm = v0.clone(), ad0.clone()
+        dr_in = torch.empty_like(vm); dr_out = torch.empty_like(vm)
+        metal.optic_dr(vm, b_v, dr_in)
+        vt, adt = v0.cpu().clone(), ad0.cpu().clone()
+        a_cpu, b_cpu, pr_cpu, sp_cpu = a_v.cpu(), b_v.cpu(), pr0.cpu(), sp0.cpu()
+        for _ in range(5):
+            sell16.substep(dr_in, vm, adm, dr_out, pr0, sp0, a_v, b_v, 1.0, 1.0, 0.9975)
+            dr_in, dr_out = dr_out, dr_in
+            dr_t = (vt + b_cpu[None]).clamp(0, 1) - b_cpu[None]
+            y_t = torch.from_numpy((M_sq_ref @ dr_t.numpy()[0]).astype(np.float32))[None]
+            inp_t = (1.0 * y_t + pr_cpu - 1.0 * adt) + sp_cpu
+            vt = inp_t + (vt - inp_t) * a_cpu[None]
+            adt = dr_t + (adt - dr_t) * 0.9975
+        dr_t_final = (vt + b_cpu[None]).clamp(0, 1) - b_cpu[None]
+        torch.testing.assert_close(vm.cpu(), vt, rtol=1e-4, atol=1e-4)
+        torch.testing.assert_close(adm.cpu(), adt, rtol=1e-4, atol=1e-4)
+        torch.testing.assert_close(dr_in.cpu(), dr_t_final, rtol=1e-4, atol=1e-4)
+
+    def test_parallel_group_means_and_ui_helpers(self):
+        rng = np.random.default_rng(9)
+        N = 60_000
+        rates = torch.from_numpy(rng.uniform(0.0, 100.0, size=(2, N)).astype(np.float32)).to("mps")
+        groups = [np.array([], dtype=np.int32), np.array([3], dtype=np.int32),
+                  np.arange(0, 50_000, dtype=np.int32), np.arange(10, 1000, 7, dtype=np.int32)]
+        ptr = torch.tensor(np.r_[0, np.cumsum([len(g) for g in groups])], dtype=torch.int32, device="mps")
+        idx = torch.tensor(np.concatenate(groups), dtype=torch.int32, device="mps")
+        got = metal.group_means(ptr, idx, rates, None).cpu().numpy()
+        r_np = rates.cpu().numpy()
+        for b in range(2):
+            for k, g in enumerate(groups):
+                want = float(r_np[b, g].mean()) if len(g) else 0.0
+                np.testing.assert_allclose(got[b, k], want, rtol=1e-5, atol=1e-5)
+        # abs_mean and extract_r16_contrast
+        vec = torch.randn(1, 12345, device="mps")
+        torch.testing.assert_close(metal.abs_mean(vec).cpu(), vec.abs().mean().reshape(1).cpu(), rtol=1e-5, atol=1e-5)
+        c5 = torch.randn(1466 * 5, device="mps")
+        torch.testing.assert_close(metal.extract_r16_contrast(c5).cpu(), c5.view(-1, 5)[:, 0].cpu(), rtol=0, atol=0)
+
 
 @unittest.skipUnless(HAVE, "Metal kernels need an MPS device")
 class BrainTests(unittest.TestCase):
@@ -153,6 +252,78 @@ class BrainTests(unittest.TestCase):
                     np.testing.assert_allclose(a, b, rtol=1e-5, atol=1e-5)
             fb.wings.gf = np.array([], dtype=int)  # selector mutation must invalidate group cache
             self.assertEqual(fb.motor().row(0).gf, 0.0)
+
+    def test_compact_b1_lif_grid_stride_delays_and_mutation_fallbacks(self):
+        # Test >256 simultaneous spikes (grid-stride scatter_from_list), n_delay=1 and n_delay=4,
+        # frozen+pruned compact path vs Torch reference, plus external mutation fallbacks.
+        import pandas as pd
+        from flyverse.connectome import Connectome
+        N = 400
+        rng = np.random.default_rng(21)
+        rows = rng.integers(0, 300, size=2000)
+        cols = rng.integers(0, 300, size=2000)
+        W = sp.csr_matrix((rng.integers(1, 15, size=2000).astype(np.float32), (rows, cols)), shape=(N, N))
+        nrn = pd.DataFrame({
+            "bodyId": np.arange(1, N + 1, dtype=np.int64),
+            "type": ["ORN_DM1" if i < 20 else "KC" for i in range(N)],
+            "superclass": ["ol_intrinsic" if i >= 300 else "cb_intrinsic" for i in range(N)],
+            "nt": ["acetylcholine"] * N,
+            "in_syn": np.asarray(abs(W).sum(axis=1)).ravel().astype(np.float32),
+            "in_syn_l2": np.sqrt(np.asarray(W.power(2).sum(axis=1)).ravel()).astype(np.float32),
+        })
+        c = Connectome(nrn, W, {int(b): i for i, b in enumerate(nrn.bodyId)}, dataset="malecns")
+        for delay in (0.5, 2.0):
+            lp = LIFParams(delay=delay, receptor_model=None)
+            bm = Brain(c, lp, device="mps", seed=9, batch=1, metal_kernels=True)
+            bt = Brain(c, lp, device="mps", seed=9, batch=1, metal_kernels=False)
+            for br in (bm, bt):
+                br.record_activity = True
+                br.freeze(np.arange(300, N))
+                br.prune(np.arange(300, N))
+            self.assertTrue(bm._compact_csc_ok and bm._fast_lif_ok)
+            # Drive all 300 active cells simultaneously (>256 spikes in one step!)
+            for br in (bm, bt):
+                br.drive[:, :300] = 20.0
+                br.poisson_p[:, :20] = 0.25
+                br._poisson_on = True
+            bm._ack_active_write("drive")
+            bm._ack_active_write("poisson_p")
+            bm.step(20); bt.step(20)
+            self.assertTrue(bm._compact_synced and bm._fast_lif_ok)
+            for name in ("spikes", "spike_counts", "refrac"):
+                torch.testing.assert_close(getattr(bm, name), getattr(bt, name), rtol=0, atol=0, msg=name)
+            for name in ("v", "g", "rate", "adapt", "res", "spike_buf"):
+                torch.testing.assert_close(getattr(bm, name), getattr(bt, name), rtol=1e-5, atol=1e-4, msg=name)
+            # External mutation of brain.v must seamlessly fall back and match Torch
+            bm.v[0, 5] = -46.0; bt.v[0, 5] = -46.0
+            bm.spike_counts.zero_(); bt.spike_counts.zero_()
+            bm.step(10); bt.step(10)
+            self.assertFalse(bm._fast_lif_ok)
+            for name in ("spikes", "spike_counts", "v", "g", "rate", "spike_buf"):
+                torch.testing.assert_close(getattr(bm, name), getattr(bt, name), rtol=1e-5, atol=1e-4, msg=name)
+            # reset() must re-arm the compact fast path
+            bm.reset(); bt.reset()
+            self.assertTrue(bm._fast_lif_ok and not bm._compact_synced)
+
+    def test_async_h2d_smell_and_radiance_validation_guard(self):
+        # Verify caller mutation of input arrays after non-blocking H2D cannot corrupt GPU inputs,
+        # and mutating a trace_retina tensor invalidates _flyverse_valid_radiance.
+        w, _ = world.make_room(0)
+        dirs_b = np.zeros((10, 7, 3), dtype=np.float32); dirs_b[..., 0] = 1.0
+        wts = np.full(7, 1.0 / 7.0, dtype=np.float32)
+        rad = w.trace_retina(dirs_b, wts, np.array([-0.5, 0.0, 0.8]),
+                             np.array([1.0, 0.0, 0.0]), np.array([0.0, 1.0, 0.0]), np.array([0.0, 0.0, 1.0]))
+        self.assertEqual(getattr(rad, "_flyverse_valid_radiance", None), rad._version)
+        # In-place mutation increments _version, invalidating the fast-path tag
+        rad[0, 0] = -1.0
+        self.assertNotEqual(getattr(rad, "_flyverse_valid_radiance", None), rad._version)
+        # Verify FlyBrain._input safely isolates caller numpy buffer mutations
+        fb = FlyBrain(graph(), device="mps", batch=1, seed=0)
+        hz = np.array([[500.0]], dtype=np.float32)
+        fb._input("test_async", np.array([0]), hz)
+        hz[...] = 0.0  # immediate overwrite on CPU must not corrupt queued MPS copy
+        torch.mps.synchronize()
+        self.assertAlmostEqual(float(fb.brain.poisson_p[0, 0].cpu()), 500.0 * fb.brain.p.dt / 1000.0, places=6)
 
 
 @unittest.skipUnless(HAVE, "Metal kernels need an MPS device")

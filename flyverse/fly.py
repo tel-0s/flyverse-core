@@ -307,12 +307,13 @@ class FlyBrain:
     def vision(self, radiance):
         self._require("vision", self.optic)
         if isinstance(radiance, torch.Tensor):
+            verified = getattr(radiance, "_flyverse_valid_radiance", None) == radiance._version
             value = radiance.to(device=self.device, dtype=torch.float32)
             if value.ndim == 2:
                 value = value[None].expand(self.B, -1, -1)
             if value.shape != (self.B, self.retina.n_columns, 4):
                 raise ValueError(f"radiance must have shape ({self.B}, {self.retina.n_columns}, 4) or ({self.retina.n_columns}, 4)")
-            if value.numel():
+            if value.numel() and not verified:
                 mn, mx = torch.aminmax(value)
                 lo, hi = torch.stack((mn, mx)).cpu().tolist()
                 if not (lo >= 0.0 and math.isfinite(hi)):
@@ -325,9 +326,12 @@ class FlyBrain:
                 raise ValueError(f"radiance must have shape ({self.B}, {self.retina.n_columns}, 4) or ({self.retina.n_columns}, 4)")
             if arr.size and not (np.isfinite(arr).all() and (arr >= 0).all()):
                 raise ValueError("radiance must be finite and nonnegative")
-            if not arr.flags.c_contiguous or not arr.flags.writeable:
-                arr = np.array(arr, dtype=np.float32, copy=True, order="C")
-            value = torch.as_tensor(arr, dtype=torch.float32, device=self.device)
+            arr = np.array(arr, dtype=np.float32, copy=True, order="C")
+            if self._radiance is None or self.brain.p.surrogate_grad:
+                self._radiance = torch.from_numpy(arr).to(device=self.device, non_blocking=(self.device.type == "mps"))
+            else:
+                self._radiance.copy_(torch.from_numpy(arr), non_blocking=(self.device.type == "mps"))
+            return
         if self._radiance is None or self.brain.p.surrogate_grad:
             self._radiance = value.clone()
         else:
@@ -336,15 +340,41 @@ class FlyBrain:
     def _input(self, name, idx, hz):
         # Cache GPU selectors and avoid a host sync to rediscover whether inputs are on.
         if name not in self._input_indices:
-            self._input_indices[name] = self.brain._idx(idx)
+            ti = self.brain._idx(idx)
+            self._input_indices[name] = ti
+            if self.brain.metal:
+                if not hasattr(self, "_input_i32"):
+                    self._input_i32 = {}; self._input_frozen = {}
+                self._input_i32[name] = ti.to(torch.int32).contiguous()
+                self._input_frozen[name] = bool((self.brain.active[ti] == 0).any())
         arr = np.asarray(hz, dtype=np.float32)
         is_on = bool(np.any(arr > 0))
         if not is_on and not self._inputs_on.get(name, True) and not self._pulses and self._extensions is None:
             return
-        ti = self._input_indices[name]
-        prob = torch.as_tensor(arr, device=self.device) * (self.brain.p.dt / 1000)
-        self.brain.poisson_p[:, ti] = prob
-        self._base_poisson[:, ti] = prob
+        if self.brain.metal:
+            from . import metal
+            if arr.ndim == 1:
+                arr = np.broadcast_to(arr[None], (self.B, arr.shape[0]))
+            # Fresh owned contiguous copy guarantees async non_blocking H2D cannot race with caller mutations.
+            fresh = np.array(arr, dtype=np.float32, copy=True, order="C")
+            if not hasattr(self, "_input_bufs"):
+                self._input_bufs = {}
+            hz_t = self._input_bufs.get(name)
+            if hz_t is None or hz_t.shape != fresh.shape:
+                hz_t = torch.empty(fresh.shape, dtype=torch.float32, device=self.device)
+                self._input_bufs[name] = hz_t
+            hz_t.copy_(torch.from_numpy(fresh), non_blocking=True)
+            metal.scatter_poisson(self._input_i32[name], hz_t, self.brain.poisson_p, self._base_poisson,
+                                  self.brain.p.dt / 1000.0)
+            if not self._input_frozen[name]:
+                self.brain._ack_active_write("poisson_p")
+            else:
+                self.brain._fast_lif_ok = False
+        else:
+            ti = self._input_indices[name]
+            prob = torch.as_tensor(arr, device=self.device) * (self.brain.p.dt / 1000)
+            self.brain.poisson_p[:, ti] = prob
+            self._base_poisson[:, ti] = prob
         self._inputs_on[name] = is_on
         if self._pulses or self._extensions is not None:
             self._refresh_poisson()
@@ -365,8 +395,13 @@ class FlyBrain:
         self._require("wind", self.wind_sense or (True if receivers else None))
         if self.wind_sense is not None:
             rE, rC = self.wind_sense.rates(dL, dR, self.B)
-            self._input("wind_E", self.wind_sense.joE, rE)
-            self._input("wind_C", self.wind_sense.joC, rC)
+            if self.brain.metal:
+                if not hasattr(self, "_wind_idx"):
+                    self._wind_idx = np.concatenate([self.wind_sense.joE, self.wind_sense.joC])
+                self._input("wind", self._wind_idx, np.concatenate([rE, rC], axis=1))
+            else:
+                self._input("wind_E", self.wind_sense.joE, rE)
+                self._input("wind_C", self.wind_sense.joC, rC)
         for inst in receivers:inst.observe_wind(dL,dR)
 
     def interoception(self, energy, *, sated=False, airborne=False, feeding=False):
@@ -517,7 +552,14 @@ class FlyBrain:
         if self.optic is not None and self._radiance is not None:
             intensity = self._extensions.vision_intensity if self._extensions else None
             kwargs = {} if intensity is None else {"intensity": intensity}
-            self.brain.drive.copy_(self.optic.step_frame(self._radiance, self.brain.rate, elapsed, **kwargs))
+            if self.optic.metal and self._extensions is None:
+                if not getattr(self.brain, "_drive_non_spk_clean", False):
+                    self.brain.drive.zero_()
+                    self.brain._drive_non_spk_clean = True
+                self.optic.step_frame(self._radiance, self.brain.rate, elapsed, _drive_out=self.brain.drive, **kwargs)
+                self.brain._ack_active_write("drive")
+            else:
+                self.brain.drive.copy_(self.optic.step_frame(self._radiance, self.brain.rate, elapsed, **kwargs))
             self._vision_has_advanced = True
             if self._extensions is not None:
                 self._extensions.sensory_drive.copy_(self.brain.drive)

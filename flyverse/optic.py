@@ -165,6 +165,97 @@ def _mv(M, x: torch.Tensor) -> torch.Tensor:
     return (M @ x.T.contiguous()).T
 
 
+def _retinotopic_morton_perm(c: Connectome, rate_idx: np.ndarray, M_rr: sp.csr_matrix) -> np.ndarray:
+    """Order optic-lobe rate neurons along a per-eye 2D retinotopic Morton (Z-order) curve.
+
+    Propagates (hex1, hex2) from annotated columnar cells through local (non-hub) recurrent edges
+    so each neuron's synaptic neighbourhood sits inside a ~5 KB L1-cache window."""
+    n = len(rate_idx)
+    if n <= 32:
+        return np.arange(n, dtype=np.int32)
+    nrn = c.neurons.iloc[rate_idx]
+    has_hex = "hex1" in nrn.columns and "hex2" in nrn.columns
+    side_s = nrn["somaSide"].fillna("").to_numpy() if "somaSide" in nrn.columns else np.full(n, "")
+    side_h = nrn["hex_side"].fillna("").to_numpy() if "hex_side" in nrn.columns else np.full(n, "")
+    side = np.where(side_h != "", side_h, side_s)
+    side_code = np.where(side == "L", 0, np.where(side == "R", 1, 2))
+    out_deg = np.bincount(M_rr.indices, minlength=n) if M_rr.nnz else np.zeros(n, dtype=np.int64)
+    if not has_hex or not M_rr.nnz:
+        return np.lexsort((-out_deg, side_code)).astype(np.int32)
+    h1 = nrn["hex1"].to_numpy(dtype=np.float64)
+    h2 = nrn["hex2"].to_numpy(dtype=np.float64)
+    known = np.isfinite(h1) & np.isfinite(h2)
+    if not known.any():
+        return np.lexsort((-out_deg, side_code)).astype(np.int32)
+    A = abs(M_rr)
+    AT = A.T.tocsr()
+    deg = np.diff(M_rr.indptr) + out_deg
+    keep_p = (deg <= 800).astype(np.float64)
+    x_pos = np.where(known, h1, 0.0)
+    y_pos = np.where(known, h2, 0.0)
+    w_known = known.astype(np.float64)
+
+    def sym_mv(v):
+        kv = keep_p * v
+        return keep_p * (A @ kv + AT @ kv)
+
+    for _ in range(4):
+        sx = sym_mv(x_pos * w_known)
+        sy = sym_mv(y_pos * w_known)
+        sw = sym_mv(w_known)
+        upd = (~known) & (sw > 0)
+        x_pos = np.where(upd, sx / np.maximum(sw, 1e-9), x_pos)
+        y_pos = np.where(upd, sy / np.maximum(sw, 1e-9), y_pos)
+        w_known = np.where(upd, 1.0, w_known)
+        miss_s = side_code == 2
+        if miss_s.any():
+            sl = sym_mv((side_code == 0).astype(np.float64))
+            sr = sym_mv((side_code == 1).astype(np.float64))
+            side_code = np.where(miss_s & (sl > sr), 0, np.where(miss_s & (sr > sl), 1, side_code))
+
+    def part1by1(v: np.ndarray) -> np.ndarray:
+        v = v.astype(np.uint32) & 0xFFFF
+        v = (v | (v << 8)) & 0x00FF00FF
+        v = (v | (v << 4)) & 0x0F0F0F0F
+        v = (v | (v << 2)) & 0x33333333
+        v = (v | (v << 1)) & 0x55555555
+        return v
+
+    qx = np.clip(np.round((x_pos - np.nanmin(h1)) * 2.0), 0, 255).astype(np.uint32)
+    qy = np.clip(np.round((y_pos - np.nanmin(h2)) * 2.0), 0, 255).astype(np.uint32)
+    morton = np.where(w_known > 0, part1by1(qx) | (part1by1(qy) << 1), np.uint32(0xFFFFFFFF))
+    return np.lexsort((-out_deg, morton, side_code)).astype(np.int32)
+
+
+def _try_sell_int(M: sp.csr_matrix, row_scale: np.ndarray, device, cls):
+    """Build lossless MetalSELL16 / MetalSELL24 when M[i, j] == row_scale[i] * small_int exactly; else None."""
+    if M.shape[1] > 131072 or M.nnz < 50_000:
+        return None
+    rs = np.asarray(row_scale, dtype=np.float32)
+    if rs.shape != (M.shape[0],) or (rs <= 0).any():
+        return None
+    nnz_row = np.diff(M.indptr)
+    rid = np.repeat(np.arange(M.shape[0], dtype=np.int32), nnz_row)
+    est = M.data / rs[rid]
+    c_int = np.rint(est)
+    if float(np.abs(c_int).max()) > 4096.0 or float(np.abs(est - c_int).max()) > 5e-4:
+        return None
+    if float(np.abs(c_int.astype(np.float32) * rs[rid] - M.data).max()) > 2e-6:
+        return None
+    M_int = sp.csr_matrix((c_int.astype(np.float32), M.indices, M.indptr), shape=M.shape)
+    M_int._has_sorted_indices = M.has_sorted_indices
+    M_int._has_canonical_format = M.has_canonical_format
+    return cls(M_int, rs, device)
+
+
+def _try_sell24(M: sp.csr_matrix, row_scale: np.ndarray, device):
+    return _try_sell_int(M, row_scale, device, metal.MetalSELL24)
+
+
+def _try_sell16(M: sp.csr_matrix, row_scale: np.ndarray, device):
+    return _try_sell_int(M, row_scale, device, metal.MetalSELL16)
+
+
 class OpticLobe:
     def __init__(self, c: Connectome, retina: Retina, params: OpticParams | None = None, device=None, batch: int = 1,
                  metal_kernels: bool | None = None, cuda_kernels: bool | None = None, cuda_sparse: str = "torch",
@@ -380,6 +471,7 @@ class OpticLobe:
         self.delta_rate = torch.zeros(self.B, self.n_rate, device=self.device)
         self._dr = torch.zeros(self.B, self.n_rate, device=self.device)                   # metal substeps: current dr
         self._cuda_dr = self._dr   # scratch recomputed at each CUDA frame, including after restore
+        self._sell_rr = None
         if self.metal:
             mean_sens = np.zeros((n_col * 5, 4), dtype=np.float32)
             if self.n_pr:
@@ -389,7 +481,10 @@ class OpticLobe:
                 mean_sens[nz] /= cnt_flat[nz, None]
             self._mean_sens_t = torch.from_numpy(mean_sens).to(self.device)
             self._pr_cell_i32 = torch.as_tensor(rows.astype(np.int32, copy=False), device=self.device)
+            self._spk_idx_i32 = torch.as_tensor(self.spk_idx.astype(np.int32, copy=False), device=self.device)
             self._a_pr_buf = torch.empty(self.B, self.n_pr, dtype=torch.float32, device=self.device)
+            self._s_buf = torch.empty(self.B, self.n_spk, dtype=torch.float32, device=self.device)
+            self._out_spk_buf = torch.empty(self.B, self.n_spk, dtype=torch.float32, device=self.device)
             self._y_buf = torch.empty(self.B, self.n_rate, dtype=torch.float32, device=self.device)
             if self.W_rr._seg16 and self.B > 1:
                 b_pad = 4 if self.B <= 4 else ((self.B + 7) // 8) * 8
@@ -407,6 +502,33 @@ class OpticLobe:
         bl_map = DEFAULT_BASELINE_BY_TYPE if self.p.baseline_by_type is None else self.p.baseline_by_type
         self.b_vec = torch.from_numpy(np.array([bl_map.get(t, self.p.baseline) for t in types[self.rate_idx]], dtype=np.float32)).to(self.device)
         self._a_ad = float(np.exp(-self.p.dt_ms / self.p.adapt_tau_ms))
+        # B=1 Apple Silicon fast path: retinotopic 2D Morton ordering + lossless 16-bit SELL-32-k2 (d9w7) fused substep.
+        # Keeps all public tensors (v, adapt, delta_rate, W_*) in original rate_idx order.
+        if self.metal and self.B == 1 and not self._hooks and 0 < self.n_rate <= 131072 and M_rr.nnz >= 50_000:
+            perm = _retinotopic_morton_perm(c, self.rate_idx, M_rr)
+            M_rr_p = M_rr[perm][:, perm].tocsr(); M_rr_p.sort_indices()
+            rs_ol_p = inv_ol[self.rate_idx][perm].astype(np.float32, copy=False)
+            sell_rr = _try_sell16(M_rr_p, rs_ol_p, self.device)
+            if sell_rr is not None:
+                self._sell_rr = sell_rr
+                self._perm_t = torch.from_numpy(perm).to(self.device)
+                perm_l = self._perm_t.long()
+                M_rp_p = M_rp[perm, :].tocsr(); M_rp_p.sort_indices()
+                M_rs_p = M_rs[perm, :].tocsr(); M_rs_p.sort_indices()
+                M_sr_p = M_sr[:, perm].tocsr(); M_sr_p.sort_indices()
+                self._W_rp_p = metal.MetalCSR(M_rp_p, self.device)
+                self._W_rs_p = _try_sell24(M_rs_p, rs_ol_p, self.device) or metal.MetalCSR(M_rs_p, self.device)
+                self._W_sr_p = _try_sell24(M_sr_p, inv_out[self.spk_idx].astype(np.float32, copy=False), self.device) \
+                    or metal.MetalCSR(M_sr_p, self.device)
+                self._v_p = torch.zeros(1, self.n_rate, device=self.device)
+                self._adapt_p = torch.zeros(1, self.n_rate, device=self.device)
+                self._dr_p = torch.zeros(1, self.n_rate, device=self.device)
+                self._dr_p2 = torch.zeros(1, self.n_rate, device=self.device)
+                self._pr_in_p = torch.empty(1, self.n_rate, device=self.device)
+                self._spk_in_p = torch.empty(1, self.n_rate, device=self.device)
+                self._a_p = self._a[perm_l].contiguous()
+                self._b_p = self.b_vec[perm_l].contiguous()
+                self._perm_ver = None
 
     # ------------------------------------------------------------------ per-stream hooks (opt-in; OpticParams docstring)
     @staticmethod
@@ -628,13 +750,14 @@ class OpticLobe:
         self.r0 = self.b_vec[None].clone()
         self._r0_version = (self.r0, self.r0._version, self.b_vec._version)
 
-    def step_frame(self, col_radiance: torch.Tensor, spk_rate_hz: torch.Tensor, frame_ms: float, *, intensity=None) -> torch.Tensor:
+    def step_frame(self, col_radiance: torch.Tensor, spk_rate_hz: torch.Tensor, frame_ms: float, *,
+                   intensity=None, _drive_out: torch.Tensor | None = None) -> torch.Tensor:
         if self.surrogate_grad:
             return self._step_frame_grad(col_radiance, spk_rate_hz, frame_ms, intensity=intensity)
-        return self._step_frame_inference(col_radiance, spk_rate_hz, frame_ms, intensity=intensity)
+        return self._step_frame_inference(col_radiance, spk_rate_hz, frame_ms, intensity=intensity, _drive_out=_drive_out)
 
     @torch.no_grad()
-    def _step_frame_inference(self, col_radiance, spk_rate_hz, frame_ms, *, intensity=None):
+    def _step_frame_inference(self, col_radiance, spk_rate_hz, frame_ms, *, intensity=None, _drive_out=None):
         """Advance the optic lobe by one frame; returns the drive (B, N) in mV for the spiking brain.
         spk_rate_hz: the brain's rate tensor, (B, N) (or (N,))."""
         if self.r0 is None:
@@ -643,10 +766,59 @@ class OpticLobe:
                                            _out=self._a_pr_buf if self.metal else None)
         if spk_rate_hz.dim() == 1:
             spk_rate_hz = spk_rate_hz[None]
-        s = (spk_rate_hz[:, self.spk_idx_t] / 100.0).clamp(0, 3)
         total = self._pending_ms + frame_ms
         steps = int(np.floor((total + 1e-9) / self.p.dt_ms))
         self._pending_ms = max(0.0, total - steps * self.p.dt_ms)
+        r0_is_b = (self._r0_version is not None and self._r0_version[0] is self.r0
+                   and self._r0_version[1] == self.r0._version and self._r0_version[2] == self.b_vec._version)
+
+        # B=1 Morton SELL24 fast path on Metal (lossless integer-factored 3-tier SpMV)
+        if self._sell_rr is not None and steps:
+            p = self.p
+            metal.gather_spk_rate(self._spk_idx_i32, spk_rate_hz.contiguous(), self._s_buf)
+            self._W_rp_p.matvec(a_pr, out=self._pr_in_p)
+            if p.gain_in != 1.0:
+                self._pr_in_p.mul_(p.gain_in)
+            if isinstance(self._W_rs_p, metal.MetalSELL24):
+                self._W_rs_p.matvec(self._s_buf, out=self._spk_in_p, gain=p.gain_fb)
+            else:
+                self._W_rs_p.matvec(self._s_buf, out=self._spk_in_p)
+                if p.gain_fb != 1.0:
+                    self._spk_in_p.mul_(p.gain_fb)
+            cur_ver = (self.v._version, self.adapt._version, self._a._version, self.b_vec._version)
+            if self._perm_ver != cur_ver:
+                metal.gather_optic_state(self._perm_t, self.v, self.adapt, self._v_p, self._adapt_p)
+                if self._perm_ver is not None and self._perm_ver[2:] != cur_ver[2:]:
+                    perm_l = self._perm_t.long()
+                    self._a_p = self._a[perm_l].contiguous()
+                    self._b_p = self.b_vec[perm_l].contiguous()
+            dr_in, dr_out = self._dr_p, self._dr_p2
+            metal.optic_dr(self._v_p, self._b_p, dr_in)
+            for _ in range(steps):
+                self._sell_rr.substep(dr_in, self._v_p, self._adapt_p, dr_out,
+                                      self._pr_in_p, self._spk_in_p, self._a_p, self._b_p,
+                                      p.gain_rr, p.adapt_gain, self._a_ad)
+                dr_in, dr_out = dr_out, dr_in
+            metal.scatter_optic_state(self._perm_t, self._v_p, self._adapt_p, dr_in,
+                                      self.v, self.adapt, self.delta_rate, r0_is_b)
+            self._perm_ver = (self.v._version, self.adapt._version, self._a._version, self.b_vec._version)
+            if not r0_is_b:
+                torch.sub(self.rates(), self.r0, out=self.delta_rate)
+            dr = self.delta_rate
+            drive = torch.zeros(self.B, self.c.n, device=self.device) if _drive_out is None else _drive_out
+            if r0_is_b:
+                self._W_sr_p.matvec(dr_in, out=self._out_spk_buf)
+            else:
+                self.W_sr.matvec(dr, out=self._out_spk_buf)
+            metal.scatter_optic_drive(self._spk_idx_i32, self._out_spk_buf, drive, p.gain_out_mv, p.drive_clip_mv)
+            self.last["dr"] = dr
+            return drive
+
+        if self.metal:
+            metal.gather_spk_rate(self._spk_idx_i32, spk_rate_hz.contiguous(), self._s_buf)
+            s = self._s_buf
+        else:
+            s = (spk_rate_hz[:, self.spk_idx_t] / 100.0).clamp(0, 3)
         metal_dr_ready = None
         if steps:
             # Photoreceptor activity and spiking feedback are held for this frame.
@@ -681,8 +853,6 @@ class OpticLobe:
             else:
                 for _ in range(steps):
                     self._substep(pr_input, spk_input)
-        r0_is_b = (self._r0_version is not None and self._r0_version[0] is self.r0
-                   and self._r0_version[1] == self.r0._version and self._r0_version[2] == self.b_vec._version)
         if self.metal and r0_is_b:
             if metal_dr_ready is not None:
                 self.delta_rate.copy_(metal_dr_ready)
@@ -691,8 +861,16 @@ class OpticLobe:
         else:
             torch.sub(self.rates(), self.r0, out=self.delta_rate)
         dr = self.delta_rate
-        drive = torch.zeros(self.B, self.c.n, device=self.device)
-        drive[:, self.spk_idx_t] = (self.p.gain_out_mv * self._output(dr)).clamp(-self.p.drive_clip_mv, self.p.drive_clip_mv)
+        if self.metal and not self._hooks:
+            drive = torch.zeros(self.B, self.c.n, device=self.device) if _drive_out is None else _drive_out
+            self.W_sr.matvec(dr, out=self._out_spk_buf)
+            metal.scatter_optic_drive(self._spk_idx_i32, self._out_spk_buf, drive, self.p.gain_out_mv, self.p.drive_clip_mv)
+        else:
+            drive = torch.zeros(self.B, self.c.n, device=self.device)
+            drive[:, self.spk_idx_t] = (self.p.gain_out_mv * self._output(dr)).clamp(-self.p.drive_clip_mv, self.p.drive_clip_mv)
+            if _drive_out is not None:
+                _drive_out.copy_(drive)
+                drive = _drive_out
         self.last["dr"] = dr
         return drive
 

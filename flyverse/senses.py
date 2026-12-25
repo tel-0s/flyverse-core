@@ -55,33 +55,62 @@ class Smell:
         self._is_left = self.side[None] > 0
         self._is_right = self.side[None] < 0
         self._glom_idx: dict[str, np.ndarray] = {}
+        self._glom_parts: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
         if len(self.glom):
             order = np.argsort(self.glom, kind="stable")
             sorted_g = self.glom[order]
             names, starts = np.unique(sorted_g, return_index=True)
             groups = np.split(order, starts[1:])
             self._glom_idx = {str(n): grp for n, grp in zip(names, groups)}
+            for n, grp in self._glom_idx.items():
+                s = self.side[grp]
+                self._glom_parts[n] = (grp[s > 0], grp[s < 0], grp[s == 0])
 
     def rates(self, cL: dict, cR: dict, batch=1):
         """Concentrations keyed by glomerulus; omitted keys mean zero concentration."""
+        if not isinstance(cL, dict) or not isinstance(cR, dict):
+            raise TypeError("concentrations must be dictionaries keyed by glomerulus")
         n_orn = len(self.orn_idx)
-        glom_idx = self._glom_idx
+        parts = self._glom_parts
+        conc = np.zeros((batch, n_orn))
+        seen = set()
 
-        def expand(values):
-            if not isinstance(values, dict):
-                raise TypeError("concentrations must be dictionaries keyed by glomerulus")
-            result = np.zeros((batch, n_orn))
-            for name, value in values.items():
+        def get_vec(value, name):
+            if isinstance(value, np.ndarray) and value.shape == (batch,) and value.dtype == np.float64:
+                if not np.isfinite(value).all():
+                    raise ValueError(f"{name} must be finite and scalar or shape ({batch},)")
+                v = value
+            else:
                 v = batch_values(value, batch, name)
-                if np.any(v < 0):
-                    raise ValueError("concentrations must be nonnegative")
-                idx = glom_idx.get(name)
-                if idx is not None:
-                    result[:, idx] = v[:, None]
-            return result
-        left, right = expand(cL), expand(cR)
-        concentration = np.where(self._is_left, left, np.where(self._is_right, right, .5 * (left + right)))
-        return self.base_hz + self.max_hz * concentration / (concentration + self.half_conc)
+            if np.any(v < 0):
+                raise ValueError("concentrations must be nonnegative")
+            return v
+
+        for name, valL in cL.items():
+            vL = get_vec(valL, name)
+            p = parts.get(name)
+            if name in cR:
+                seen.add(name)
+                vR = get_vec(cR[name], name)
+                if p is not None:
+                    iL, iR, iB = p
+                    if iL.size: conc[:, iL] = vL[:, None]
+                    if iR.size: conc[:, iR] = vR[:, None]
+                    if iB.size: conc[:, iB] = (0.5 * (vL + vR))[:, None]
+            elif p is not None:
+                iL, _, iB = p
+                if iL.size: conc[:, iL] = vL[:, None]
+                if iB.size: conc[:, iB] = (0.5 * vL)[:, None]
+        for name, valR in cR.items():
+            if name in seen:
+                continue
+            vR = get_vec(valR, name)
+            p = parts.get(name)
+            if p is not None:
+                _, iR, iB = p
+                if iR.size: conc[:, iR] = vR[:, None]
+                if iB.size: conc[:, iB] = (0.5 * vR)[:, None]
+        return self.base_hz + self.max_hz * conc / (conc + self.half_conc)
 
 
 class Wind:

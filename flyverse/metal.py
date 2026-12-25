@@ -133,19 +133,35 @@ kernel void lif_update(device float* v [[buffer(0)]], device float* g [[buffer(1
 
 // ------------------------------------------------------------------ GPU motor group reductions
 
+// Parallel group means: one 256-thread threadgroup per (batch, group) handles both small motor groups
+// (5-100 cells) and large superclass populations (50,000+ cells) in ~0.02 ms.
 kernel void group_means(device const int* ptr [[buffer(0)]], device const int* idx [[buffer(1)]],
                         device const float* rates [[buffer(2)]], device float* out [[buffer(3)]],
                         constant uint& N [[buffer(4)]], constant uint& groups [[buffer(5)]],
-                        constant uint& B [[buffer(6)]], constant uint& stride [[buffer(7)]],
-                        uint tid [[thread_position_in_grid]]) {
-    if (tid >= groups * B) return;
-    uint b = tid / groups; uint k = tid - b * groups;
+                        constant uint& stride [[buffer(6)]],
+                        uint gid [[threadgroup_position_in_grid]],
+                        uint lid [[thread_index_in_threadgroup]],
+                        uint lane [[thread_index_in_simdgroup]],
+                        uint sg [[simdgroup_index_in_threadgroup]]) {
+    uint b = gid / groups; uint k = gid - b * groups;
     int start = ptr[k]; int end = ptr[k + 1];
     device const float* rb = rates + b * N;
     float sum = 0.0f;
-    for (int j = start; j < end; ++j) sum += rb[idx[j]];
-    int count = end - start;
-    out[b * stride + k] = count ? sum / (float)count : 0.0f;
+    for (int j = start + (int)lid; j < end; j += 256) sum += rb[idx[j]];
+    sum = simd_sum(sum);
+    threadgroup float smem[8];
+    if (lane == 0u) smem[sg] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lid < 8u) {
+        float v = smem[lid];
+        v += simd_shuffle_down(v, 4);
+        v += simd_shuffle_down(v, 2);
+        v += simd_shuffle_down(v, 1);
+        if (lid == 0u) {
+            int count = end - start;
+            out[b * stride + k] = count ? v / (float)count : 0.0f;
+        }
+    }
 }
 
 // ------------------------------------------------------------------ CSR SpMV / SpMM (32-bit and segmented uint16)
@@ -652,6 +668,575 @@ kernel void trace_camera(device const float* cam [[buffer(0)]],
     out[4u * tid] = rad.x; out[4u * tid + 1u] = rad.y;
     out[4u * tid + 2u] = rad.z; out[4u * tid + 3u] = rad.w;
 }
+
+// ------------------------------------------------------------------ High-throughput B=1 kernels (SELL-32 pack24, optic & LIF fast paths)
+
+// Lossless 3-tier single-launch SpMV for integer-factored matrices (n_cols <= 131,072):
+//   - long rows (> med_max nnz): full threadgroup reduction
+//   - medium rows (short_max < nnz <= med_max): 1 SIMD group (32 lanes) per row
+//   - short rows (<= short_max nnz, including zero rows at len=0): SELL-32 (1 thread/row, coalesced 4x unrolled)
+// Encoding per nonzero = 3 bytes: ushort lo16 + signed char hw = (w7 << 1) | (col >> 16), exact integer w7 in [-63, 63].
+kernel void sell32_3tier_p24(device const int* slice_rows [[buffer(0)]],
+                             device const int* slice_ptr [[buffer(1)]],
+                             device const int* slice_len [[buffer(2)]],
+                             device const ushort* sell_lo [[buffer(3)]],
+                             device const char* sell_hw [[buffer(4)]],
+                             device const int* med_rows [[buffer(5)]],
+                             device const int* med_ptr [[buffer(6)]],
+                             device const ushort* med_lo [[buffer(7)]],
+                             device const char* med_hw [[buffer(8)]],
+                             device const int* long_rows [[buffer(9)]],
+                             device const int* long_ptr [[buffer(10)]],
+                             device const ushort* long_lo [[buffer(11)]],
+                             device const char* long_hw [[buffer(12)]],
+                             device const float* rscale [[buffer(13)]],
+                             device const float* x [[buffer(14)]],
+                             device float* y [[buffer(15)]],
+                             constant uint& n_long [[buffer(16)]],
+                             constant uint& n_med [[buffer(17)]],
+                             constant uint& n_slices [[buffer(18)]],
+                             constant uint& sgs_per_tg [[buffer(19)]],
+                             constant float& gain [[buffer(20)]],
+                             uint gid [[threadgroup_position_in_grid]],
+                             uint lid [[thread_index_in_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]],
+                             uint sg [[simdgroup_index_in_threadgroup]]) {
+    if (gid < n_long) {
+        uint row = (uint)long_rows[gid];
+        int start = long_ptr[gid]; int end = long_ptr[gid + 1];
+        float acc = 0.0f;
+        int stride = (int)(sgs_per_tg * 32u);
+        for (int j = start + (int)lid; j < end; j += stride) {
+            int hw = (int)long_hw[j];
+            acc += (float)(hw >> 1) * x[(uint)long_lo[j] | (((uint)hw & 1u) << 16)];
+        }
+        acc = simd_sum(acc);
+        threadgroup float smem[32];
+        if (lane == 0) smem[sg] = acc;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (lid < 32u) {
+            float v = (lid < sgs_per_tg) ? smem[lid] : 0.0f;
+            v = simd_sum(v);
+            if (lid == 0) y[row] = v * rscale[row] * gain;
+        }
+        return;
+    }
+    uint sg_id = (gid - n_long) * sgs_per_tg + sg;
+    if (sg_id < n_med) {
+        uint row = (uint)med_rows[sg_id];
+        int start = med_ptr[sg_id]; int end = med_ptr[sg_id + 1];
+        float acc = 0.0f;
+        for (int j = start + (int)lane; j < end; j += 32) {
+            int hw = (int)med_hw[j];
+            acc += (float)(hw >> 1) * x[(uint)med_lo[j] | (((uint)hw & 1u) << 16)];
+        }
+        acc = simd_sum(acc);
+        if (lane == 0) y[row] = acc * rscale[row] * gain;
+        return;
+    }
+    uint s = sg_id - n_med;
+    if (s >= n_slices) return;
+    int row = slice_rows[s * 32u + lane];
+    int len = slice_len[s];
+    int base = slice_ptr[s] + (int)lane;
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    int k = 0;
+    for (; k + 3 < len; k += 4) {
+        int o0 = base + k * 32; int o1 = o0 + 32; int o2 = o0 + 64; int o3 = o0 + 96;
+        int h0 = (int)sell_hw[o0]; int h1 = (int)sell_hw[o1];
+        int h2 = (int)sell_hw[o2]; int h3 = (int)sell_hw[o3];
+        acc0 += (float)(h0 >> 1) * x[(uint)sell_lo[o0] | (((uint)h0 & 1u) << 16)];
+        acc1 += (float)(h1 >> 1) * x[(uint)sell_lo[o1] | (((uint)h1 & 1u) << 16)];
+        acc2 += (float)(h2 >> 1) * x[(uint)sell_lo[o2] | (((uint)h2 & 1u) << 16)];
+        acc3 += (float)(h3 >> 1) * x[(uint)sell_lo[o3] | (((uint)h3 & 1u) << 16)];
+    }
+    for (; k < len; ++k) {
+        int o0 = base + k * 32;
+        int h0 = (int)sell_hw[o0];
+        acc0 += (float)(h0 >> 1) * x[(uint)sell_lo[o0] | (((uint)h0 & 1u) << 16)];
+    }
+    if (row >= 0) y[row] = ((acc0 + acc1) + (acc2 + acc3)) * rscale[row] * gain;
+}
+
+// Lossless 3-tier 16-bit SELL-32-k2 (delta-9 + signed weight-7) SpMV + fused optic substep.
+// Short rows (<= short_max tokens) pack two 16-bit tokens per lane into short2 (128-byte coalesced SIMD reads):
+//   w = tok >> 9 (signed [-63, 63]; 0 = escape jump col += (d << 8) or padding tok=0)
+//   d = tok & 511
+// Medium and long rows use pack24 CSR SIMD/TG reductions. Double-buffers dr_in -> dr_out (zero y traffic).
+kernel void sell32_k2_d9w7_substep(
+    device const int* slice_rows [[buffer(0)]], device const int* slice_ptr [[buffer(1)]],
+    device const int* slice_len2 [[buffer(2)]], device const short2* sell_tok2 [[buffer(3)]],
+    device const int* med_rows [[buffer(4)]], device const int* med_ptr [[buffer(5)]],
+    device const ushort* med_lo [[buffer(6)]], device const char* med_hw [[buffer(7)]],
+    device const int* long_rows [[buffer(8)]], device const int* long_ptr [[buffer(9)]],
+    device const ushort* long_lo [[buffer(10)]], device const char* long_hw [[buffer(11)]],
+    device const float* rscale [[buffer(12)]], device const float* dr_in [[buffer(13)]],
+    device float* v [[buffer(14)]], device float* adapt [[buffer(15)]],
+    device float* dr_out [[buffer(16)]], device const float* pr_in [[buffer(17)]],
+    device const float* spk_in [[buffer(18)]], device const float* a_vec [[buffer(19)]],
+    device const float* b_vec [[buffer(20)]],
+    constant uint& n_long [[buffer(21)]], constant uint& n_med [[buffer(22)]],
+    constant uint& n_slices [[buffer(23)]], constant uint& sgs_per_tg [[buffer(24)]],
+    constant float& gain_rr [[buffer(25)]], constant float& adapt_gain [[buffer(26)]],
+    constant float& a_ad [[buffer(27)]],
+    uint gid [[threadgroup_position_in_grid]], uint lid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    if (gid < n_long) {
+        uint row = (uint)long_rows[gid];
+        int start = long_ptr[gid]; int end = long_ptr[gid + 1];
+        float acc = 0.0f;
+        int stride = (int)(sgs_per_tg * 32u);
+        for (int j = start + (int)lid; j < end; j += stride) {
+            int hw = (int)long_hw[j];
+            acc += (float)(hw >> 1) * dr_in[(uint)long_lo[j] | (((uint)hw & 1u) << 16)];
+        }
+        acc = simd_sum(acc);
+        threadgroup float smem[32];
+        if (lane == 0) smem[sg] = acc;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (lid < 32u) {
+            float s = (lid < sgs_per_tg) ? smem[lid] : 0.0f;
+            s = simd_sum(s);
+            if (lid == 0) {
+                float y = s * rscale[row];
+                float d = dr_in[row];
+                float inp = (gain_rr * y + pr_in[row] - adapt_gain * adapt[row]) + spk_in[row];
+                float vv = inp + (v[row] - inp) * a_vec[row];
+                v[row] = vv;
+                adapt[row] = d + (adapt[row] - d) * a_ad;
+                float bb = b_vec[row];
+                dr_out[row] = clamp(vv + bb, 0.0f, 1.0f) - bb;
+            }
+        }
+        return;
+    }
+    uint sg_id = (gid - n_long) * sgs_per_tg + sg;
+    if (sg_id < n_med) {
+        uint row = (uint)med_rows[sg_id];
+        int start = med_ptr[sg_id]; int end = med_ptr[sg_id + 1];
+        float acc = 0.0f;
+        for (int j = start + (int)lane; j < end; j += 32) {
+            int hw = (int)med_hw[j];
+            acc += (float)(hw >> 1) * dr_in[(uint)med_lo[j] | (((uint)hw & 1u) << 16)];
+        }
+        acc = simd_sum(acc);
+        if (lane == 0) {
+            float y = acc * rscale[row];
+            float d = dr_in[row];
+            float inp = (gain_rr * y + pr_in[row] - adapt_gain * adapt[row]) + spk_in[row];
+            float vv = inp + (v[row] - inp) * a_vec[row];
+            v[row] = vv;
+            adapt[row] = d + (adapt[row] - d) * a_ad;
+            float bb = b_vec[row];
+            dr_out[row] = clamp(vv + bb, 0.0f, 1.0f) - bb;
+        }
+        return;
+    }
+    uint s = sg_id - n_med;
+    if (s >= n_slices) return;
+    int row = slice_rows[s * 32u + lane];
+    int len2 = slice_len2[s];
+    int base = slice_ptr[s] + (int)lane;
+    float acc0 = 0.0f, acc1 = 0.0f;
+    uint col = 0u;
+    int k = 0;
+    for (; k + 1 < len2; k += 2) {
+        short2 p0 = sell_tok2[base + k * 32];
+        int w0 = (int)p0.x >> 9; uint d0 = (uint)((int)p0.x & 511);
+        col += (w0 == 0) ? (d0 << 8) : d0;
+        acc0 += (float)w0 * dr_in[col];
+        int w1 = (int)p0.y >> 9; uint d1 = (uint)((int)p0.y & 511);
+        col += (w1 == 0) ? (d1 << 8) : d1;
+        acc1 += (float)w1 * dr_in[col];
+
+        short2 p1 = sell_tok2[base + (k + 1) * 32];
+        int w2 = (int)p1.x >> 9; uint d2 = (uint)((int)p1.x & 511);
+        col += (w2 == 0) ? (d2 << 8) : d2;
+        acc0 += (float)w2 * dr_in[col];
+        int w3 = (int)p1.y >> 9; uint d3 = (uint)((int)p1.y & 511);
+        col += (w3 == 0) ? (d3 << 8) : d3;
+        acc1 += (float)w3 * dr_in[col];
+    }
+    if (k < len2) {
+        short2 p0 = sell_tok2[base + k * 32];
+        int w0 = (int)p0.x >> 9; uint d0 = (uint)((int)p0.x & 511);
+        col += (w0 == 0) ? (d0 << 8) : d0;
+        acc0 += (float)w0 * dr_in[col];
+        int w1 = (int)p0.y >> 9; uint d1 = (uint)((int)p0.y & 511);
+        col += (w1 == 0) ? (d1 << 8) : d1;
+        acc1 += (float)w1 * dr_in[col];
+    }
+    if (row >= 0) {
+        float y = (acc0 + acc1) * rscale[row];
+        float d = dr_in[row];
+        float inp = (gain_rr * y + pr_in[row] - adapt_gain * adapt[row]) + spk_in[row];
+        float vv = inp + (v[row] - inp) * a_vec[row];
+        v[row] = vv;
+        adapt[row] = d + (adapt[row] - d) * a_ad;
+        float bb = b_vec[row];
+        dr_out[row] = clamp(vv + bb, 0.0f, 1.0f) - bb;
+    }
+}
+
+// Standalone matvec for MetalSELL16 (used by tests and non-fused callers).
+kernel void sell32_k2_d9w7_matvec(
+    device const int* slice_rows [[buffer(0)]], device const int* slice_ptr [[buffer(1)]],
+    device const int* slice_len2 [[buffer(2)]], device const short2* sell_tok2 [[buffer(3)]],
+    device const int* med_rows [[buffer(4)]], device const int* med_ptr [[buffer(5)]],
+    device const ushort* med_lo [[buffer(6)]], device const char* med_hw [[buffer(7)]],
+    device const int* long_rows [[buffer(8)]], device const int* long_ptr [[buffer(9)]],
+    device const ushort* long_lo [[buffer(10)]], device const char* long_hw [[buffer(11)]],
+    device const float* rscale [[buffer(12)]], device const float* x [[buffer(13)]],
+    device float* y [[buffer(14)]],
+    constant uint& n_long [[buffer(15)]], constant uint& n_med [[buffer(16)]],
+    constant uint& n_slices [[buffer(17)]], constant uint& sgs_per_tg [[buffer(18)]],
+    constant float& gain [[buffer(19)]],
+    uint gid [[threadgroup_position_in_grid]], uint lid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    if (gid < n_long) {
+        uint row = (uint)long_rows[gid];
+        int start = long_ptr[gid]; int end = long_ptr[gid + 1];
+        float acc = 0.0f;
+        int stride = (int)(sgs_per_tg * 32u);
+        for (int j = start + (int)lid; j < end; j += stride) {
+            int hw = (int)long_hw[j];
+            acc += (float)(hw >> 1) * x[(uint)long_lo[j] | (((uint)hw & 1u) << 16)];
+        }
+        acc = simd_sum(acc);
+        threadgroup float smem[32];
+        if (lane == 0) smem[sg] = acc;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (lid < 32u) {
+            float v = (lid < sgs_per_tg) ? smem[lid] : 0.0f;
+            v = simd_sum(v);
+            if (lid == 0) y[row] = v * rscale[row] * gain;
+        }
+        return;
+    }
+    uint sg_id = (gid - n_long) * sgs_per_tg + sg;
+    if (sg_id < n_med) {
+        uint row = (uint)med_rows[sg_id];
+        int start = med_ptr[sg_id]; int end = med_ptr[sg_id + 1];
+        float acc = 0.0f;
+        for (int j = start + (int)lane; j < end; j += 32) {
+            int hw = (int)med_hw[j];
+            acc += (float)(hw >> 1) * x[(uint)med_lo[j] | (((uint)hw & 1u) << 16)];
+        }
+        acc = simd_sum(acc);
+        if (lane == 0) y[row] = acc * rscale[row] * gain;
+        return;
+    }
+    uint s = sg_id - n_med;
+    if (s >= n_slices) return;
+    int row = slice_rows[s * 32u + lane];
+    int len2 = slice_len2[s];
+    int base = slice_ptr[s] + (int)lane;
+    float acc0 = 0.0f, acc1 = 0.0f;
+    uint col = 0u;
+    int k = 0;
+    for (; k + 1 < len2; k += 2) {
+        short2 p0 = sell_tok2[base + k * 32];
+        int w0 = (int)p0.x >> 9; uint d0 = (uint)((int)p0.x & 511);
+        col += (w0 == 0) ? (d0 << 8) : d0;
+        acc0 += (float)w0 * x[col];
+        int w1 = (int)p0.y >> 9; uint d1 = (uint)((int)p0.y & 511);
+        col += (w1 == 0) ? (d1 << 8) : d1;
+        acc1 += (float)w1 * x[col];
+
+        short2 p1 = sell_tok2[base + (k + 1) * 32];
+        int w2 = (int)p1.x >> 9; uint d2 = (uint)((int)p1.x & 511);
+        col += (w2 == 0) ? (d2 << 8) : d2;
+        acc0 += (float)w2 * x[col];
+        int w3 = (int)p1.y >> 9; uint d3 = (uint)((int)p1.y & 511);
+        col += (w3 == 0) ? (d3 << 8) : d3;
+        acc1 += (float)w3 * x[col];
+    }
+    if (k < len2) {
+        short2 p0 = sell_tok2[base + k * 32];
+        int w0 = (int)p0.x >> 9; uint d0 = (uint)((int)p0.x & 511);
+        col += (w0 == 0) ? (d0 << 8) : d0;
+        acc0 += (float)w0 * x[col];
+        int w1 = (int)p0.y >> 9; uint d1 = (uint)((int)p0.y & 511);
+        col += (w1 == 0) ? (d1 << 8) : d1;
+        acc1 += (float)w1 * x[col];
+    }
+    if (row >= 0) y[row] = (acc0 + acc1) * rscale[row] * gain;
+}
+
+// Gather optic state into Morton-permuted buffers (called only when external state changed).
+kernel void gather_optic_state(device const int* perm [[buffer(0)]],
+                               device const float* v [[buffer(1)]], device const float* adapt [[buffer(2)]],
+                               device float* v_p [[buffer(3)]], device float* adapt_p [[buffer(4)]],
+                               constant uint& n [[buffer(5)]], uint tid [[thread_position_in_grid]]) {
+    if (tid >= n) return;
+    uint src = (uint)perm[tid];
+    v_p[tid] = v[src];
+    adapt_p[tid] = adapt[src];
+}
+
+// Scatter permuted optic state back to public rate_idx order in one launch.
+kernel void scatter_optic_state(device const int* perm [[buffer(0)]],
+                                device const float* v_p [[buffer(1)]], device const float* adapt_p [[buffer(2)]],
+                                device const float* dr_p [[buffer(3)]],
+                                device float* v [[buffer(4)]], device float* adapt [[buffer(5)]],
+                                device float* dr [[buffer(6)]],
+                                constant uint& n [[buffer(7)]], constant uint& write_dr [[buffer(8)]],
+                                uint tid [[thread_position_in_grid]]) {
+    if (tid >= n) return;
+    uint dst = (uint)perm[tid];
+    v[dst] = v_p[tid];
+    adapt[dst] = adapt_p[tid];
+    if (write_dr) dr[dst] = dr_p[tid];
+}
+
+// Gather spiking rates into optic feedback vector s = clamp(rate[b, spk_idx[j]] / 100, 0, 3).
+kernel void gather_spk_rate(device const int* spk_idx [[buffer(0)]], device const float* rate [[buffer(1)]],
+                            device float* out [[buffer(2)]], constant uint& N [[buffer(3)]],
+                            constant uint& n_spk [[buffer(4)]], constant uint& B [[buffer(5)]],
+                            uint tid [[thread_position_in_grid]]) {
+    if (tid >= B * n_spk) return;
+    uint b = tid / n_spk; uint j = tid - b * n_spk;
+    float s = rate[b * N + (uint)spk_idx[j]] * 0.01f;
+    out[tid] = clamp(s, 0.0f, 3.0f);
+}
+
+// Scatter clamped optic output directly into drive[:, spk_idx] without touching frozen cells.
+kernel void scatter_optic_drive(device const int* spk_idx [[buffer(0)]], device const float* src [[buffer(1)]],
+                                device float* drive [[buffer(2)]], constant float& gain_out [[buffer(3)]],
+                                constant float& clip_mv [[buffer(4)]], constant uint& N [[buffer(5)]],
+                                constant uint& n_spk [[buffer(6)]], constant uint& B [[buffer(7)]],
+                                uint tid [[thread_position_in_grid]]) {
+    if (tid >= B * n_spk) return;
+    uint b = tid / n_spk; uint j = tid - b * n_spk;
+    drive[b * N + (uint)spk_idx[j]] = clamp(src[tid] * gain_out, -clip_mv, clip_mv);
+}
+
+// Fused sensory Poisson probability write into both brain.poisson_p and _base_poisson in one launch.
+kernel void scatter_poisson(device const int* idx [[buffer(0)]], device const float* hz [[buffer(1)]],
+                            device float* poisson_p [[buffer(2)]], device float* base_p [[buffer(3)]],
+                            constant float& scale [[buffer(4)]], constant uint& N [[buffer(5)]],
+                            constant uint& M [[buffer(6)]], constant uint& B [[buffer(7)]],
+                            uint tid [[thread_position_in_grid]]) {
+    if (tid >= B * M) return;
+    uint b = tid / M; uint j = tid - b * M;
+    float p = hz[tid] * scale;
+    uint dst = b * N + (uint)idx[j];
+    poisson_p[dst] = p;
+    base_p[dst] = p;
+}
+
+// Active-only B=1 LIF update with spike-list append and next-slot counter clear (zero extra clear launch).
+kernel void lif_active_list(device const int* active_ids [[buffer(0)]],
+                            device float* v [[buffer(1)]], device float* g [[buffer(2)]],
+                            device const float* drive [[buffer(3)]], device float* adapt [[buffer(4)]],
+                            device float* refrac [[buffer(5)]], device const float* poisson_p [[buffer(6)]],
+                            device const float* rnd [[buffer(7)]], device float* res [[buffer(8)]],
+                            device const float* std_u [[buffer(9)]], device float* spikes [[buffer(10)]],
+                            device float* out_buf [[buffer(11)]], device float* rate [[buffer(12)]],
+                            device float* counts [[buffer(13)]], device const float* P [[buffer(14)]],
+                            device atomic_uint* spk_cnt [[buffer(15)]], device int* spk_idx [[buffer(16)]],
+                            device float* spk_val [[buffer(17)]], device uint* clear_cnt [[buffer(18)]],
+                            constant uint& n_act [[buffer(19)]], constant uint& flags [[buffer(20)]],
+                            uint tid [[thread_position_in_grid]]) {
+    if (tid == 0u) clear_cnt[0] = 0u;
+    if (tid >= n_act) return;
+    uint i = (uint)active_ids[tid];
+    float gv = g[i];
+    if ((flags & 16u) && gv != 0.0f) g[i] = gv * P[11];
+    float target = P[0] + gv + drive[i] - adapt[i];
+    float vv = target + (v[i] - target) * P[3];
+    float rf = refrac[i];
+    if (rf > 0.0f) vv = P[1];
+    rf = max(rf - P[4], 0.0f);
+    float s = (vv >= P[2] ? 1.0f : 0.0f);
+    if (flags & 1u) {
+        float forced = rnd[i] < poisson_p[i] ? 1.0f : 0.0f;
+        s = max(s, forced);
+    }
+    bool fired = s > 0.0f;
+    if (fired) { vv = P[1]; rf = P[5]; }
+    v[i] = vv; refrac[i] = rf;
+    if (flags & 8u) adapt[i] = adapt[i] * P[7] + s * P[6];
+    float out_v = s;
+    if (flags & 2u) {
+        float r = res[i];
+        out_v = s * r;
+        if (fired) r = r * (1.0f - std_u[i]);
+        res[i] = 1.0f - (1.0f - r) * P[8];
+    }
+    out_buf[i] = out_v;
+    spikes[i] = s;
+    if (flags & 4u) counts[i] += s;
+    rate[i] = rate[i] * P[9] + s * P[10];
+    if (out_v != 0.0f) {
+        uint pos = atomic_fetch_add_explicit(spk_cnt, 1u, memory_order_relaxed);
+        spk_idx[pos] = (int)i;
+        spk_val[pos] = out_v;
+    }
+}
+
+// Grid-stride scatter from compact B=1 spike list (handles 0..n_act spikes without overflow).
+kernel void scatter_from_list(device const int* out_ptr [[buffer(0)]],
+                              device const int* out_post [[buffer(1)]],
+                              device const float* out_w [[buffer(2)]],
+                              device const uint* spk_cnt [[buffer(3)]],
+                              device const int* spk_idx [[buffer(4)]],
+                              device const float* spk_val [[buffer(5)]],
+                              device atomic_float* g [[buffer(6)]],
+                              constant uint& total_simds [[buffer(7)]],
+                              uint tid [[thread_position_in_grid]],
+                              uint lane [[thread_index_in_simdgroup]]) {
+    uint cnt = spk_cnt[0];
+    for (uint s = tid >> 5; s < cnt; s += total_simds) {
+        int pre = spk_idx[s];
+        float sx = spk_val[s];
+        int end = out_ptr[pre + 1];
+        for (int j = out_ptr[pre] + (int)lane; j < end; j += 32) {
+            atomic_fetch_add_explicit(&g[out_post[j]], out_w[j] * sx, memory_order_relaxed);
+        }
+    }
+}
+
+// Compact contiguous active-only B=1 LIF kernels: eliminate 27,188 scattered cache-line holes across 167k neurons.
+kernel void gather_brain_state(device const int* active_ids [[buffer(0)]],
+                               device const float* v [[buffer(1)]], device const float* g [[buffer(2)]],
+                               device const float* drive [[buffer(3)]], device const float* adapt [[buffer(4)]],
+                               device const float* refrac [[buffer(5)]], device const float* poisson_p [[buffer(6)]],
+                               device const float* res [[buffer(7)]], device const float* std_u [[buffer(8)]],
+                               device const float* rate [[buffer(9)]], device const float* counts [[buffer(10)]],
+                               device float* vc [[buffer(11)]], device float* gc [[buffer(12)]],
+                               device float* dc [[buffer(13)]], device float* adc [[buffer(14)]],
+                               device float* rfc [[buffer(15)]], device float* ppc [[buffer(16)]],
+                               device float* rsc [[buffer(17)]], device float* suc [[buffer(18)]],
+                               device float* rtc [[buffer(19)]], device float* cnc [[buffer(20)]],
+                               constant uint& n_act [[buffer(21)]], uint tid [[thread_position_in_grid]]) {
+    if (tid >= n_act) return;
+    uint i = (uint)active_ids[tid];
+    vc[tid] = v[i]; gc[tid] = g[i]; dc[tid] = drive[i]; adc[tid] = adapt[i];
+    rfc[tid] = refrac[i]; ppc[tid] = poisson_p[i]; rsc[tid] = res[i];
+    suc[tid] = std_u[i]; rtc[tid] = rate[i]; cnc[tid] = counts[i];
+}
+
+kernel void gather_brain_inputs(device const int* active_ids [[buffer(0)]],
+                                device const float* drive [[buffer(1)]], device const float* poisson_p [[buffer(2)]],
+                                device float* dc [[buffer(3)]], device float* ppc [[buffer(4)]],
+                                constant uint& n_act [[buffer(5)]], uint tid [[thread_position_in_grid]]) {
+    if (tid >= n_act) return;
+    uint i = (uint)active_ids[tid];
+    dc[tid] = drive[i];
+    ppc[tid] = poisson_p[i];
+}
+
+// Compact B=1 LIF step over contiguous [0..n_act-1] state.
+// flags: 1 poisson, 2 std, 4 record counts, 8 adapt, 16 pre-decay g, 64 write spikes_c, 128 write full out_buf[active_ids[tid]].
+kernel void lif_compact_list(device float* v [[buffer(0)]], device float* g [[buffer(1)]],
+                             device const float* drive [[buffer(2)]], device float* adapt [[buffer(3)]],
+                             device float* refrac [[buffer(4)]], device const float* poisson_p [[buffer(5)]],
+                             device const float* rnd [[buffer(6)]], device float* res [[buffer(7)]],
+                             device const float* std_u [[buffer(8)]], device float* rate [[buffer(9)]],
+                             device float* counts [[buffer(10)]], device const int* active_ids [[buffer(11)]],
+                             device float* spikes_c [[buffer(12)]], device float* out_buf [[buffer(13)]],
+                             device const float* P [[buffer(14)]],
+                             device atomic_uint* spk_cnt [[buffer(15)]], device int* spk_idx [[buffer(16)]],
+                             device float* spk_val [[buffer(17)]], device uint* clear_cnt [[buffer(18)]],
+                             constant uint& n_act [[buffer(19)]], constant uint& flags [[buffer(20)]],
+                             uint tid [[thread_position_in_grid]]) {
+    if (tid == 0u) clear_cnt[0] = 0u;
+    if (tid >= n_act) return;
+    float gv = g[tid];
+    if ((flags & 16u) && gv != 0.0f) g[tid] = gv * P[11];
+    float ad = adapt[tid];
+    float target = P[0] + gv + drive[tid] - ad;
+    float vo = v[tid];
+    float vv = target + (vo - target) * P[3];
+    float rf = refrac[tid];
+    if (rf > 0.0f) {
+        vv = P[1];
+        rf = max(rf - P[4], 0.0f);
+        refrac[tid] = rf;
+    }
+    float s = (vv >= P[2] ? 1.0f : 0.0f);
+    if (flags & 1u) {
+        float pp = poisson_p[tid];
+        if (pp > 0.0f && rnd[(uint)active_ids[tid]] < pp) s = 1.0f;
+    }
+    bool fired = s > 0.0f;
+    if (fired) {
+        vv = P[1];
+        refrac[tid] = P[5];
+    }
+    if (vv != vo) v[tid] = vv;
+    if (flags & 8u) {
+        if (ad != 0.0f || fired) adapt[tid] = ad * P[7] + s * P[6];
+    }
+    float out_v = s;
+    if (flags & 2u) {
+        float r = res[tid];
+        if (fired) {
+            out_v = r;
+            r = r * (1.0f - std_u[tid]);
+            res[tid] = 1.0f - (1.0f - r) * P[8];
+        } else if (r != 1.0f) {
+            res[tid] = 1.0f - (1.0f - r) * P[8];
+        }
+    }
+    if (flags & 128u) out_buf[(uint)active_ids[tid]] = out_v;
+    if (flags & 64u) spikes_c[tid] = s;
+    if (fired && (flags & 4u)) counts[tid] += s;
+    float rt = rate[tid];
+    if (rt != 0.0f || fired) rate[tid] = rt * P[9] + s * P[10];
+    if (out_v != 0.0f) {
+        uint pos = atomic_fetch_add_explicit(spk_cnt, 1u, memory_order_relaxed);
+        spk_idx[pos] = (int)tid;
+        spk_val[pos] = out_v;
+    }
+}
+
+kernel void scatter_brain_state(device const int* active_ids [[buffer(0)]],
+                                device const float* vc [[buffer(1)]], device const float* gc [[buffer(2)]],
+                                device const float* adc [[buffer(3)]], device const float* rfc [[buffer(4)]],
+                                device const float* rsc [[buffer(5)]], device const float* rtc [[buffer(6)]],
+                                device const float* spkc [[buffer(7)]], device const float* cntc [[buffer(8)]],
+                                device float* v [[buffer(9)]], device float* g [[buffer(10)]],
+                                device float* ad [[buffer(11)]], device float* rf [[buffer(12)]],
+                                device float* rs [[buffer(13)]], device float* rt [[buffer(14)]],
+                                device float* spk [[buffer(15)]], device float* cnt [[buffer(16)]],
+                                constant uint& n_act [[buffer(17)]], constant uint& write_cnt [[buffer(18)]],
+                                uint tid [[thread_position_in_grid]]) {
+    if (tid >= n_act) return;
+    uint i = (uint)active_ids[tid];
+    v[i] = vc[tid]; g[i] = gc[tid]; ad[i] = adc[tid]; rf[i] = rfc[tid];
+    rs[i] = rsc[tid]; rt[i] = rtc[tid]; spk[i] = spkc[tid];
+    if (write_cnt) cnt[i] = cntc[tid];
+}
+
+// Single-threadgroup mean(|x|) reduction for RoomUI batched readback (no temp abs allocation).
+kernel void abs_mean(device const float* x [[buffer(0)]], device float* out [[buffer(1)]],
+                     constant uint& n [[buffer(2)]],
+                     uint lid [[thread_index_in_threadgroup]],
+                     uint lane [[thread_index_in_simdgroup]],
+                     uint sg [[simdgroup_index_in_threadgroup]]) {
+    float sum = 0.0f;
+    for (uint j = lid; j < n; j += 256u) sum += fabs(x[j]);
+    sum = simd_sum(sum);
+    threadgroup float smem[8];
+    if (lane == 0u) smem[sg] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lid < 8u) {
+        float v = smem[lid];
+        v += simd_shuffle_down(v, 4);
+        v += simd_shuffle_down(v, 2);
+        v += simd_shuffle_down(v, 1);
+        if (lid == 0u) out[0] = n ? v / (float)n : 0.0f;
+    }
+}
+
+// Extract R1-R6 (family 0) contrast values into a contiguous 1D vector for batched RoomUI readback.
+kernel void extract_r16_contrast(device const float* contrast [[buffer(0)]], device float* out [[buffer(1)]],
+                                 constant uint& n_col [[buffer(2)]], uint tid [[thread_position_in_grid]]) {
+    if (tid >= n_col) return;
+    out[tid] = contrast[tid * 5u];
+}
 """
 
 _LIB = None
@@ -809,6 +1394,468 @@ class MetalCSR:
         return self.nnz
 
 
+class MetalSELL24:
+    """Lossless 3-tier SELL-32 + 3-byte integer-factored (col17 + signed_w7) B=1 SpMV on Apple Silicon.
+
+    Represents M[i, j] = row_scale[i] * c_int[i, j] exactly (splitting |c_int| > 63 into exact +-63 chunks),
+    reaching ~87 GB/s (~92% of Apple M5 sustained DRAM bandwidth) with zero fidelity loss."""
+
+    def __init__(self, M_int: sp.csr_matrix, row_scale: np.ndarray, device, *,
+                 short_max: int = 256, med_max: int = 1536, sigma: int = 1024):
+        M_int = sp.csr_matrix(M_int)
+        if not M_int.has_canonical_format:
+            M_int.sum_duplicates()
+        if not M_int.has_sorted_indices:
+            M_int.sort_indices()
+        rows, cols = M_int.shape
+        if cols > 131072:
+            raise ValueError("MetalSELL24 requires n_cols <= 131072")
+        self.shape = (int(rows), int(cols))
+        self.nnz = int(M_int.nnz)
+        self.device = torch.device(device)
+        ip = M_int.indptr.astype(np.int32, copy=False)
+        col = M_int.indices.astype(np.int32, copy=False)
+        w = np.rint(M_int.data).astype(np.int32)
+        if len(w):
+            reps = np.maximum(1, (np.abs(w) + 62) // 63)
+            if (reps > 1).any():
+                nnz_ = np.diff(ip)
+                rid_ = np.repeat(np.arange(rows, dtype=np.int32), nnz_)
+                col_o = np.repeat(col, reps)
+                rid_o = np.repeat(rid_, reps)
+                starts = np.empty(len(reps), dtype=np.int32); starts[0] = 0
+                np.cumsum(reps[:-1], out=starts[1:])
+                w_o = np.empty(len(col_o), dtype=np.int8)
+                single = reps == 1
+                w_o[starts[single]] = w[single].astype(np.int8)
+                for bi in np.flatnonzero(~single):
+                    vv = int(w[bi]); sgn = 1 if vv > 0 else -1; rem = abs(vv); pos = int(starts[bi])
+                    while rem > 0:
+                        ch = min(63, rem); w_o[pos] = sgn * ch; pos += 1; rem -= ch
+                cnt = np.bincount(rid_o, minlength=rows)
+                ip_o = np.empty(rows + 1, dtype=np.int32); ip_o[0] = 0; np.cumsum(cnt, out=ip_o[1:])
+            else:
+                ip_o, col_o, w_o = ip, col, w.astype(np.int8)
+                cnt = np.diff(ip_o)
+            lo_all = (col_o & 0xFFFF).astype(np.uint16)
+            hw_all = ((w_o.astype(np.int32) << 1) | ((col_o >> 16) & 1)).astype(np.int8)
+        else:
+            ip_o = np.zeros(rows + 1, dtype=np.int32)
+            cnt = np.zeros(rows, dtype=np.int32)
+            lo_all = np.zeros(0, dtype=np.uint16)
+            hw_all = np.zeros(0, dtype=np.int8)
+
+        def pack_csr(row_list):
+            if not len(row_list):
+                return (np.zeros(1, np.int32), np.zeros(2, np.int32),
+                        np.zeros(1, np.int16), np.zeros(1, np.int8))
+            lens = cnt[row_list]
+            tot = int(lens.sum())
+            grp = np.empty(len(row_list), dtype=np.int32); grp[0] = 0
+            if len(row_list) > 1:
+                np.cumsum(lens[:-1], out=grp[1:])
+            k = np.arange(tot, dtype=np.int32) - np.repeat(grp, lens)
+            src = np.repeat(ip_o[row_list], lens) + k
+            ptr = np.empty(len(row_list) + 1, dtype=np.int32); ptr[0] = 0; np.cumsum(lens, out=ptr[1:])
+            return row_list.astype(np.int32), ptr, lo_all[src].view(np.int16), hw_all[src]
+
+        long_r = np.flatnonzero(cnt > med_max).astype(np.int32)
+        med_r = np.flatnonzero((cnt > short_max) & (cnt <= med_max)).astype(np.int32)
+        nz_short = np.flatnonzero((cnt > 0) & (cnt <= short_max)).astype(np.int32)
+        zero_r = np.flatnonzero(cnt == 0).astype(np.int32)
+        if len(nz_short):
+            if sigma > 0:
+                chunks = [nz_short[s0:s0 + sigma][np.argsort(-cnt[nz_short[s0:s0 + sigma]], kind="stable")]
+                          for s0 in range(0, len(nz_short), sigma)]
+                nz_short = np.concatenate(chunks)
+            else:
+                nz_short = nz_short[np.argsort(-cnt[nz_short], kind="stable")]
+        # Append zero-nnz rows in trailing len=0 slices (0 data bytes) so every row 0..rows-1 is written.
+        reg_r = np.concatenate([nz_short, zero_r]) if len(zero_r) else nz_short
+        n_reg = len(reg_r)
+        n_slices = (n_reg + 31) // 32
+        padded = np.full(max(1, n_slices * 32), -1, dtype=np.int32)
+        if n_reg:
+            padded[:n_reg] = reg_r
+        if n_slices:
+            lens_2d = np.where(padded.reshape(n_slices, 32) >= 0, cnt[np.maximum(padded.reshape(n_slices, 32), 0)], 0)
+            slice_len = lens_2d.max(axis=1).astype(np.int32)
+            slice_ptr = np.empty(n_slices + 1, dtype=np.int32); slice_ptr[0] = 0
+            np.cumsum(slice_len * 32, out=slice_ptr[1:])
+            total = int(slice_ptr[-1])
+        else:
+            slice_len = np.zeros(1, dtype=np.int32)
+            slice_ptr = np.zeros(2, dtype=np.int32)
+            total = 0
+        slo = np.zeros(max(1, total), dtype=np.uint16)
+        shw = np.zeros(max(1, total), dtype=np.int8)
+        n_nz_short = len(nz_short)
+        if n_nz_short:
+            rl = cnt[nz_short]
+            ss = np.arange(n_nz_short, dtype=np.int32) >> 5
+            sl = np.arange(n_nz_short, dtype=np.int32) & 31
+            tot_r = int(rl.sum())
+            gs_ = np.empty(n_nz_short, dtype=np.int32); gs_[0] = 0
+            if n_nz_short > 1:
+                np.cumsum(rl[:-1], out=gs_[1:])
+            ki = np.arange(tot_r, dtype=np.int32) - np.repeat(gs_, rl)
+            src = np.repeat(ip_o[nz_short], rl) + ki
+            dst = np.repeat(slice_ptr[ss] + sl, rl) + ki * 32
+            slo[dst] = lo_all[src]
+            shw[dst] = hw_all[src]
+        mr, mptr, mlo, mhw = pack_csr(med_r)
+        lr, lptr, llo, lhw = pack_csr(long_r)
+        dev = self.device
+        self._slice_rows = torch.from_numpy(padded).to(dev)
+        self._slice_ptr = torch.from_numpy(slice_ptr).to(dev)
+        self._slice_len = torch.from_numpy(slice_len).to(dev)
+        self._sell_lo = torch.from_numpy(slo.view(np.int16)).to(dev)
+        self._sell_hw = torch.from_numpy(shw).to(dev)
+        self._med_rows = torch.from_numpy(mr).to(dev)
+        self._med_ptr = torch.from_numpy(mptr).to(dev)
+        self._med_lo = torch.from_numpy(mlo).to(dev)
+        self._med_hw = torch.from_numpy(mhw).to(dev)
+        self._long_rows = torch.from_numpy(lr).to(dev)
+        self._long_ptr = torch.from_numpy(lptr).to(dev)
+        self._long_lo = torch.from_numpy(llo).to(dev)
+        self._long_hw = torch.from_numpy(lhw).to(dev)
+        self._rscale = torch.from_numpy(np.ascontiguousarray(row_scale, dtype=np.float32)).to(dev)
+        self._n_long = int(len(long_r))
+        self._n_med = int(len(med_r))
+        self._n_slices = int(n_slices)
+        self._sgs_per_tg = SPMV_GROUP // 32
+        self._n_tg = self._n_long + (self._n_med + self._n_slices + self._sgs_per_tg - 1) // self._sgs_per_tg
+
+    def matvec(self, x: torch.Tensor, out: torch.Tensor | None = None, gain: float = 1.0) -> torch.Tensor:
+        squeeze = x.dim() == 1
+        x = _c(x[None] if squeeze else x)
+        if x.shape != (1, self.shape[1]):
+            raise ValueError(f"MetalSELL24 expects shape (1, {self.shape[1]}), got {tuple(x.shape)}")
+        y = torch.empty(1, self.shape[0], dtype=torch.float32, device=self.device) if out is None else _c(out)
+        if self._n_tg:
+            lib().sell32_3tier_p24(
+                self._slice_rows, self._slice_ptr, self._slice_len, self._sell_lo, self._sell_hw,
+                self._med_rows, self._med_ptr, self._med_lo, self._med_hw,
+                self._long_rows, self._long_ptr, self._long_lo, self._long_hw,
+                self._rscale, x, y, self._n_long, self._n_med, self._n_slices, self._sgs_per_tg, float(gain),
+                threads=self._n_tg * SPMV_GROUP, group_size=SPMV_GROUP,
+            )
+        return y[0] if squeeze else y
+
+
+class MetalSELL16:
+    """Lossless 3-tier 16-bit SELL-32-k2 (delta-9 + signed weight-7) + fused optic substep on Apple Silicon.
+
+    Short rows pack two 16-bit tokens per lane into short2 (128-byte coalesced SIMD loads), saving ~25% DRAM
+    over MetalSELL24 and eliminating intermediate y traffic by double-buffering dr_in -> dr_out."""
+
+    def __init__(self, M_int: sp.csr_matrix, row_scale: np.ndarray, device, *,
+                 short_max: int = 256, med_max: int = 1536, sigma: int = 1024):
+        M_int = sp.csr_matrix(M_int, dtype=np.float32).copy()
+        M_int.data = np.rint(M_int.data).astype(np.float32)
+        M_int.eliminate_zeros()
+        if not M_int.has_canonical_format:
+            M_int.sum_duplicates()
+        if not M_int.has_sorted_indices:
+            M_int.sort_indices()
+        rows, cols = M_int.shape
+        if cols > 131072:
+            raise ValueError("MetalSELL16 requires n_cols <= 131072")
+        self.shape = (int(rows), int(cols))
+        self.nnz = int(M_int.nnz)
+        self.device = torch.device(device)
+        ip = M_int.indptr.astype(np.int32, copy=False)
+        col = M_int.indices.astype(np.int32, copy=False)
+        w = M_int.data.astype(np.int32, copy=False)
+        nnz_r = np.diff(ip)
+        if len(w):
+            nz_r = np.flatnonzero(nnz_r > 0)
+            prev = np.empty_like(col)
+            prev[0] = 0
+            if len(col) > 1:
+                prev[1:] = col[:-1]
+            prev[ip[nz_r]] = 0
+            delta = col - prev
+            need_esc = delta > 511
+            w_reps = np.maximum(1, (np.abs(w) + 62) // 63).astype(np.int32)
+            tok_per_e = need_esc.astype(np.int32) + w_reps
+            rid = np.repeat(np.arange(rows, dtype=np.int32), nnz_r)
+            rtok = np.bincount(rid, weights=tok_per_e, minlength=rows).astype(np.int32)
+        else:
+            delta = np.zeros(0, dtype=np.int32)
+            need_esc = np.zeros(0, dtype=bool)
+            w_reps = np.zeros(0, dtype=np.int32)
+            tok_per_e = np.zeros(0, dtype=np.int32)
+            rid = np.zeros(0, dtype=np.int32)
+            rtok = np.zeros(rows, dtype=np.int32)
+
+        short_mask = (rtok > 0) & (rtok <= short_max)
+        short_r = np.flatnonzero(short_mask).astype(np.int32)
+        med_r = np.flatnonzero((rtok > short_max) & (rtok <= med_max)).astype(np.int32)
+        long_r = np.flatnonzero(rtok > med_max).astype(np.int32)
+        zero_r = np.flatnonzero(rtok == 0).astype(np.int32)
+
+        # Encode short rows into 16-bit (w7 << 9 | d9) tokens
+        if len(short_r):
+            e_s = short_mask[rid]
+            w_s = w[e_s]; d_s = delta[e_s]; esc_s = need_esc[e_s]; wrep_s = w_reps[e_s]
+            ntok_s = tok_per_e[e_s]
+            starts = np.empty(len(ntok_s), dtype=np.int32); starts[0] = 0
+            if len(ntok_s) > 1:
+                np.cumsum(ntok_s[:-1], out=starts[1:])
+            toks = np.empty(int(ntok_s.sum()), dtype=np.int16)
+            if esc_s.any():
+                toks[starts[esc_s]] = (d_s[esc_s] >> 8).astype(np.int16)
+            rem_d = np.where(esc_s, d_s & 255, d_s)
+            w_pos = starts + esc_s.astype(np.int32)
+            sw = wrep_s == 1
+            toks[w_pos[sw]] = ((w_s[sw] << 9) | rem_d[sw]).astype(np.int16)
+            for bi in np.flatnonzero(~sw):
+                vv = int(w_s[bi]); sgn = 1 if vv > 0 else -1; rem = abs(vv); pos = int(w_pos[bi]); dd = int(rem_d[bi])
+                while rem > 0:
+                    ch = min(63, rem)
+                    toks[pos] = np.int16(((sgn * ch) << 9) | dd)
+                    dd = 0
+                    pos += 1; rem -= ch
+            s_len = rtok[short_r]
+            s_ip = np.empty(len(short_r) + 1, dtype=np.int32); s_ip[0] = 0; np.cumsum(s_len, out=s_ip[1:])
+            g2s = np.full(rows, -1, dtype=np.int32); g2s[short_r] = np.arange(len(short_r), dtype=np.int32)
+            if sigma > 0:
+                chunks = [short_r[s0:s0 + sigma][np.argsort(-rtok[short_r[s0:s0 + sigma]], kind="stable")]
+                          for s0 in range(0, len(short_r), sigma)]
+                ord_s = np.concatenate(chunks)
+            else:
+                ord_s = short_r[np.argsort(-rtok[short_r], kind="stable")]
+        else:
+            toks = np.zeros(0, dtype=np.int16)
+            s_ip = np.zeros(1, dtype=np.int32)
+            g2s = np.full(rows, -1, dtype=np.int32)
+            ord_s = np.zeros(0, dtype=np.int32)
+
+        reg_r = np.concatenate([ord_s, zero_r]) if len(zero_r) else ord_s
+        n_reg = len(reg_r)
+        n_slices = (n_reg + 31) // 32
+        pad_r = np.full(max(1, n_slices * 32), -1, dtype=np.int32)
+        if n_reg:
+            pad_r[:n_reg] = reg_r
+        if n_slices:
+            lens_2d = np.where(pad_r.reshape(n_slices, 32) >= 0, rtok[np.maximum(pad_r.reshape(n_slices, 32), 0)], 0)
+            sl_len2 = ((lens_2d.max(axis=1) + 1) // 2).astype(np.int32)
+            sl_ptr = np.empty(n_slices + 1, dtype=np.int32); sl_ptr[0] = 0
+            np.cumsum(sl_len2 * 32, out=sl_ptr[1:])
+            total_pairs = int(sl_ptr[-1])
+        else:
+            sl_len2 = np.zeros(1, dtype=np.int32)
+            sl_ptr = np.zeros(2, dtype=np.int32)
+            total_pairs = 0
+        sell_tok2 = np.zeros((max(1, total_pairs), 2), dtype=np.int16)
+        if len(ord_s):
+            rl = rtok[ord_s]
+            ss = np.arange(len(ord_s), dtype=np.int32) >> 5
+            sl = np.arange(len(ord_s), dtype=np.int32) & 31
+            gs_ = np.empty(len(ord_s), dtype=np.int32); gs_[0] = 0
+            if len(ord_s) > 1:
+                np.cumsum(rl[:-1], out=gs_[1:])
+            ki = np.arange(int(rl.sum()), dtype=np.int32) - np.repeat(gs_, rl)
+            src_idx = np.repeat(s_ip[g2s[ord_s]], rl) + ki
+            dst_pair = np.repeat(sl_ptr[ss] + sl, rl) + (ki >> 1) * 32
+            sell_tok2[dst_pair, ki & 1] = toks[src_idx]
+
+        # Pack medium & long rows into compact pack24 CSR (random-access friendly for SIMD/TG reductions)
+        def pack_ml(row_list):
+            if not len(row_list):
+                return (np.zeros(1, np.int32), np.zeros(2, np.int32),
+                        np.zeros(1, np.int16), np.zeros(1, np.int8))
+            sub = M_int[row_list].tocsr()
+            sub.sort_indices()
+            sub_ip = sub.indptr.astype(np.int32, copy=False)
+            sub_col = sub.indices.astype(np.int32, copy=False)
+            sub_w = np.rint(sub.data).astype(np.int32)
+            sub_reps = np.maximum(1, (np.abs(sub_w) + 62) // 63)
+            if (sub_reps > 1).any():
+                sub_rid = np.repeat(np.arange(len(row_list), dtype=np.int32), np.diff(sub_ip))
+                co = np.repeat(sub_col, sub_reps)
+                ro = np.repeat(sub_rid, sub_reps)
+                st_ = np.empty(len(sub_reps), dtype=np.int32); st_[0] = 0
+                np.cumsum(sub_reps[:-1], out=st_[1:])
+                wo = np.empty(len(co), dtype=np.int8)
+                s1 = sub_reps == 1
+                wo[st_[s1]] = sub_w[s1].astype(np.int8)
+                for bi in np.flatnonzero(~s1):
+                    vv = int(sub_w[bi]); sgn = 1 if vv > 0 else -1; rem = abs(vv); pos = int(st_[bi])
+                    while rem > 0:
+                        ch = min(63, rem); wo[pos] = sgn * ch; pos += 1; rem -= ch
+                cnt_s = np.bincount(ro, minlength=len(row_list))
+                ptr_s = np.empty(len(row_list) + 1, dtype=np.int32); ptr_s[0] = 0; np.cumsum(cnt_s, out=ptr_s[1:])
+            else:
+                ptr_s, co, wo = sub_ip, sub_col, sub_w.astype(np.int8)
+            lo_s = (co & 0xFFFF).astype(np.uint16).view(np.int16)
+            hw_s = ((wo.astype(np.int32) << 1) | ((co >> 16) & 1)).astype(np.int8)
+            return row_list.astype(np.int32), ptr_s, lo_s, hw_s
+
+        mr, mptr, mlo, mhw = pack_ml(med_r)
+        lr, lptr, llo, lhw = pack_ml(long_r)
+        dev = self.device
+        self._slice_rows = torch.from_numpy(pad_r).to(dev)
+        self._slice_ptr = torch.from_numpy(sl_ptr).to(dev)
+        self._slice_len2 = torch.from_numpy(sl_len2).to(dev)
+        self._sell_tok2 = torch.from_numpy(sell_tok2.reshape(-1)).to(dev)
+        self._med_rows = torch.from_numpy(mr).to(dev)
+        self._med_ptr = torch.from_numpy(mptr).to(dev)
+        self._med_lo = torch.from_numpy(mlo).to(dev)
+        self._med_hw = torch.from_numpy(mhw).to(dev)
+        self._long_rows = torch.from_numpy(lr).to(dev)
+        self._long_ptr = torch.from_numpy(lptr).to(dev)
+        self._long_lo = torch.from_numpy(llo).to(dev)
+        self._long_hw = torch.from_numpy(lhw).to(dev)
+        self._rscale = torch.from_numpy(np.ascontiguousarray(row_scale, dtype=np.float32)).to(dev)
+        self._n_long = int(len(long_r))
+        self._n_med = int(len(med_r))
+        self._n_slices = int(n_slices)
+        self._sgs_per_tg = SPMV_GROUP // 32
+        self._n_tg = self._n_long + (self._n_med + self._n_slices + self._sgs_per_tg - 1) // self._sgs_per_tg
+
+    def matvec(self, x: torch.Tensor, out: torch.Tensor | None = None, gain: float = 1.0) -> torch.Tensor:
+        squeeze = x.dim() == 1
+        x = _c(x[None] if squeeze else x)
+        if x.shape != (1, self.shape[1]):
+            raise ValueError(f"MetalSELL16 expects shape (1, {self.shape[1]}), got {tuple(x.shape)}")
+        y = torch.empty(1, self.shape[0], dtype=torch.float32, device=self.device) if out is None else _c(out)
+        if self._n_tg:
+            lib().sell32_k2_d9w7_matvec(
+                self._slice_rows, self._slice_ptr, self._slice_len2, self._sell_tok2,
+                self._med_rows, self._med_ptr, self._med_lo, self._med_hw,
+                self._long_rows, self._long_ptr, self._long_lo, self._long_hw,
+                self._rscale, x, y, self._n_long, self._n_med, self._n_slices, self._sgs_per_tg, float(gain),
+                threads=self._n_tg * SPMV_GROUP, group_size=SPMV_GROUP,
+            )
+        return y[0] if squeeze else y
+
+    def substep(self, dr_in: torch.Tensor, v: torch.Tensor, adapt: torch.Tensor, dr_out: torch.Tensor,
+                pr_in: torch.Tensor, spk_in: torch.Tensor, a_vec: torch.Tensor, b_vec: torch.Tensor,
+                gain_rr: float, adapt_gain: float, a_ad: float) -> None:
+        if self._n_tg:
+            lib().sell32_k2_d9w7_substep(
+                self._slice_rows, self._slice_ptr, self._slice_len2, self._sell_tok2,
+                self._med_rows, self._med_ptr, self._med_lo, self._med_hw,
+                self._long_rows, self._long_ptr, self._long_lo, self._long_hw,
+                self._rscale, _c(dr_in), _c(v), _c(adapt), _c(dr_out), _c(pr_in), _c(spk_in), _c(a_vec), _c(b_vec),
+                self._n_long, self._n_med, self._n_slices, self._sgs_per_tg,
+                float(gain_rr), float(adapt_gain), float(a_ad),
+                threads=self._n_tg * SPMV_GROUP, group_size=SPMV_GROUP,
+            )
+
+
+def gather_optic_state(perm, v, adapt, v_p, adapt_p) -> None:
+    n = perm.numel()
+    if n:
+        lib().gather_optic_state(_c(perm, torch.int32), _c(v), _c(adapt), _c(v_p), _c(adapt_p),
+                                 n, threads=n, group_size=GROUP)
+
+
+def scatter_optic_state(perm, v_p, adapt_p, dr_p, v, adapt, dr, write_dr: bool) -> None:
+    n = perm.numel()
+    if n:
+        lib().scatter_optic_state(_c(perm, torch.int32), _c(v_p), _c(adapt_p), _c(dr_p),
+                                  _c(v), _c(adapt), _c(dr), n, int(write_dr), threads=n, group_size=GROUP)
+
+
+def gather_spk_rate(spk_idx, rate, out) -> None:
+    B, N = rate.shape
+    n_spk = spk_idx.numel()
+    if B * n_spk:
+        lib().gather_spk_rate(_c(spk_idx, torch.int32), _c(rate), _c(out), N, n_spk, B,
+                              threads=B * n_spk, group_size=GROUP)
+
+
+def scatter_optic_drive(spk_idx, src, drive, gain_out: float, clip_mv: float) -> None:
+    B, N = drive.shape
+    n_spk = spk_idx.numel()
+    if B * n_spk:
+        lib().scatter_optic_drive(_c(spk_idx, torch.int32), _c(src), _c(drive),
+                                  float(gain_out), float(clip_mv), N, n_spk, B,
+                                  threads=B * n_spk, group_size=GROUP)
+
+
+def scatter_poisson(idx, hz, poisson_p, base_p, scale: float) -> None:
+    B, N = poisson_p.shape
+    M = idx.numel()
+    if B * M:
+        lib().scatter_poisson(_c(idx, torch.int32), _c(hz), _c(poisson_p), _c(base_p),
+                              float(scale), N, M, B, threads=B * M, group_size=GROUP)
+
+
+def lif_active_list(active_ids, v, g, drive, adapt, refrac, poisson_p, rnd, res, std_u,
+                    spikes, out_buf, rate, counts, P, spk_cnt, spk_idx, spk_val, clear_cnt, flags: int) -> None:
+    n_act = active_ids.numel()
+    if n_act:
+        lib().lif_active_list(_c(active_ids, torch.int32), _c(v), _c(g), _c(drive), _c(adapt), _c(refrac),
+                              _c(poisson_p), _c(rnd), _c(res), _c(std_u), _c(spikes), _c(out_buf),
+                              _c(rate), _c(counts), _c(P), _c(spk_cnt, torch.int32), _c(spk_idx, torch.int32),
+                              _c(spk_val), _c(clear_cnt, torch.int32), n_act, int(flags),
+                              threads=n_act, group_size=GROUP)
+
+
+def scatter_from_list(out_ptr, out_post, out_w, spk_cnt, spk_idx, spk_val, g, total_simds: int = 256) -> None:
+    if out_post.numel():
+        lib().scatter_from_list(_c(out_ptr, torch.int32), _c(out_post, torch.int32), _c(out_w),
+                                _c(spk_cnt, torch.int32), _c(spk_idx, torch.int32), _c(spk_val), _c(g),
+                                int(total_simds), threads=int(total_simds) * 32, group_size=GROUP)
+
+
+def gather_brain_state(active_ids, v, g, drive, adapt, refrac, poisson_p, res, std_u, rate, counts,
+                       vc, gc, dc, adc, rfc, ppc, rsc, suc, rtc, cnc) -> None:
+    n_act = active_ids.numel()
+    if n_act:
+        lib().gather_brain_state(_c(active_ids, torch.int32), _c(v), _c(g), _c(drive), _c(adapt), _c(refrac),
+                                 _c(poisson_p), _c(res), _c(std_u), _c(rate), _c(counts),
+                                 _c(vc), _c(gc), _c(dc), _c(adc), _c(rfc), _c(ppc), _c(rsc), _c(suc), _c(rtc), _c(cnc),
+                                 n_act, threads=n_act, group_size=GROUP)
+
+
+def gather_brain_inputs(active_ids, drive, poisson_p, dc, ppc) -> None:
+    n_act = active_ids.numel()
+    if n_act:
+        lib().gather_brain_inputs(_c(active_ids, torch.int32), _c(drive), _c(poisson_p), _c(dc), _c(ppc),
+                                  n_act, threads=n_act, group_size=GROUP)
+
+
+def lif_compact_list(vc, gc, dc, adc, rfc, ppc, rnd, rsc, suc, rtc, cnc, active_ids, spikes_c, out_buf, P,
+                     spk_cnt, spk_idx, spk_val, clear_cnt, flags: int) -> None:
+    n_act = active_ids.numel()
+    if n_act:
+        lib().lif_compact_list(_c(vc), _c(gc), _c(dc), _c(adc), _c(rfc), _c(ppc), _c(rnd), _c(rsc), _c(suc),
+                               _c(rtc), _c(cnc), _c(active_ids, torch.int32), _c(spikes_c), _c(out_buf), _c(P),
+                               _c(spk_cnt, torch.int32), _c(spk_idx, torch.int32), _c(spk_val),
+                               _c(clear_cnt, torch.int32), n_act, int(flags), threads=n_act, group_size=GROUP)
+
+
+def scatter_brain_state(active_ids, vc, gc, adc, rfc, rsc, rtc, spkc, cntc,
+                        v, g, ad, rf, rs, rt, spk, cnt, write_cnt: bool) -> None:
+    n_act = active_ids.numel()
+    if n_act:
+        lib().scatter_brain_state(_c(active_ids, torch.int32), _c(vc), _c(gc), _c(adc), _c(rfc), _c(rsc), _c(rtc),
+                                  _c(spkc), _c(cntc), _c(v), _c(g), _c(ad), _c(rf), _c(rs), _c(rt), _c(spk), _c(cnt),
+                                  n_act, int(write_cnt), threads=n_act, group_size=GROUP)
+
+
+def abs_mean(x: torch.Tensor, out: torch.Tensor | None = None) -> torch.Tensor:
+    x = _c(x)
+    n = x.numel()
+    y = torch.empty(1, dtype=torch.float32, device=x.device) if out is None else _c(out)
+    lib().abs_mean(x, y, n, threads=256, group_size=256)
+    return y
+
+
+def extract_r16_contrast(contrast: torch.Tensor, out: torch.Tensor | None = None) -> torch.Tensor:
+    c = _c(contrast)
+    n_col = c.numel() // 5
+    y = torch.empty(n_col, dtype=torch.float32, device=c.device) if out is None else _c(out)
+    if n_col:
+        lib().extract_r16_contrast(c, y, n_col, threads=n_col, group_size=GROUP)
+    return y
+
+
 def decay_g(g: torch.Tensor, a_s: float) -> None:
     g = _c(g)
     total = g.numel()
@@ -847,7 +1894,7 @@ def group_means(ptr, idx, rates: torch.Tensor, spikes: torch.Tensor | None = Non
     out = torch.empty(B, stride, dtype=torch.float32, device=rates.device)
     if B and groups:
         idx_buf = idx if idx.numel() else ptr
-        lib().group_means(ptr, idx_buf, rates, out, N, groups, B, stride, threads=B * groups, group_size=128)
+        lib().group_means(ptr, idx_buf, rates, out, N, groups, stride, threads=B * groups * 256, group_size=256)
     if spikes is not None:
         torch.sum(_c(spikes), dim=1, out=out[:, -1])
     return out

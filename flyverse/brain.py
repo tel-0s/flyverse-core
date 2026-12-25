@@ -487,6 +487,9 @@ class Brain:
         self._W_slow_cpu = S
         self.K = 1; self._kvec = None; self._W_k = {}; self._acc = {}; self._W_slow_k = {}
         self.W = None; self.W_slow = None
+        self._W_csc_np = None
+        self._compact_csc_ok = False
+        self._compact_synced = False
         if not _defer_weights:
             self.set_weights(W)
             self._set_slow_weights(S)
@@ -551,6 +554,21 @@ class Brain:
                                     self._a_std, self._a_r, (1 - self._a_r) * 1000.0 / p.dt, self._a_s],
                                    dtype=torch.float32, device=dev)
             self._rnd_buf = torch.empty(B, N, dtype=torch.float32, device=dev)
+            self._drive_non_spk_clean = True
+            if B == 1:
+                self._active_ids = torch.arange(N, dtype=torch.int32, device=dev)
+                self._active_np = np.arange(N, dtype=np.int32)
+                self._ring_slots = self.n_delay + 1
+                self._spk_cnts = [torch.zeros(1, dtype=torch.int32, device=dev) for _ in range(self._ring_slots)]
+                self._spk_idxs = [torch.empty(max(1, N), dtype=torch.int32, device=dev) for _ in range(self._ring_slots)]
+                self._spk_vals = [torch.empty(max(1, N), dtype=torch.float32, device=dev) for _ in range(self._ring_slots)]
+                self._ring_pos = 0
+                self._fast_lif_ok = True
+                self._rebuild_compact_lif()
+                self._fast_vers = self._snapshot_metal_vers()
+            else:
+                self._fast_lif_ok = False
+                self._fast_vers = None
 
     def set_weights(self, W) -> None:
         """Install a (post, pre) scipy sparse matrix of synaptic weights in mV (already scaled by w_syn)."""
@@ -572,6 +590,10 @@ class Brain:
             self._out_w = torch.from_numpy(Wc.data.astype(np.float32, copy=False)).to(self.device, dtype)
             self._out_pre = (torch.as_tensor(np.flatnonzero(np.diff(Wc.indptr)).astype(np.int32), device=self.device)
                              if (self.cuda or self.metal) and self.cuda_compact else None)
+            if self.metal and self.B == 1:
+                self._W_csc_np = (Wc.indptr.astype(np.int32, copy=False), Wc.indices.astype(np.int32, copy=False))
+                if hasattr(self, "active"):
+                    self._rebuild_compact_lif()
         else:
             dtype = torch.float16 if self.p.weight_dtype == "float16" else torch.float32
             self.W = self._sparse(W, dtype)
@@ -747,6 +769,60 @@ class Brain:
             idx = idx.copy()
         return torch.as_tensor(idx, device=self.device, dtype=torch.long)
 
+    def _snapshot_metal_vers(self):
+        return (self.v._version, self.g._version, self.drive._version, self.adapt._version, self.refrac._version,
+                self.poisson_p._version, self.res._version, self.spikes._version, self.rate._version,
+                self.spike_buf._version, self.active._version, self.spike_counts._version)
+
+    def _rebuild_compact_lif(self) -> None:
+        """Build compact contiguous [0..n_act-1] CSC and state buffers for B=1 Metal LIF when all edges are active->active."""
+        self._compact_csc_ok = False
+        self._compact_synced = False
+        if not (self.metal and self.B == 1 and self._W_csc_np is not None):
+            return
+        act = self._active_np
+        n_act = len(act)
+        if n_act == 0:
+            return
+        indptr, indices = self._W_csc_np
+        nnz = len(indices)
+        g2c = np.full(self.n, -1, dtype=np.int32)
+        g2c[act] = np.arange(n_act, dtype=np.int32)
+        # Verify no synapse starts from or targets a frozen neuron (guaranteed when prune_frozen=True or nothing frozen).
+        if n_act < self.n and nnz:
+            frozen = g2c < 0
+            if (np.diff(indptr)[frozen] > 0).any() or (g2c[indices] < 0).any():
+                return
+        c_ptr = np.empty(n_act + 1, dtype=np.int32)
+        c_ptr[:-1] = indptr[act]
+        c_ptr[-1] = nnz
+        c_post = g2c[indices] if nnz else np.zeros(0, dtype=np.int32)
+        dev = self.device
+        self._c_out_ptr = torch.from_numpy(c_ptr).to(dev)
+        self._c_out_post = torch.from_numpy(c_post).to(dev)
+        self._c_v = torch.empty(n_act, dtype=torch.float32, device=dev)
+        self._c_g = torch.empty(n_act, dtype=torch.float32, device=dev)
+        self._c_drive = torch.empty(n_act, dtype=torch.float32, device=dev)
+        self._c_adapt = torch.empty(n_act, dtype=torch.float32, device=dev)
+        self._c_refrac = torch.empty(n_act, dtype=torch.float32, device=dev)
+        self._c_poisson = torch.empty(n_act, dtype=torch.float32, device=dev)
+        self._c_res = torch.empty(n_act, dtype=torch.float32, device=dev)
+        self._c_std_u = torch.empty(n_act, dtype=torch.float32, device=dev)
+        self._c_rate = torch.empty(n_act, dtype=torch.float32, device=dev)
+        self._c_counts = torch.empty(n_act, dtype=torch.float32, device=dev)
+        self._c_spikes = torch.empty(n_act, dtype=torch.float32, device=dev)
+        self._compact_csc_ok = True
+
+    def _ack_active_write(self, field: str) -> None:
+        """Record a known-safe write restricted to active (non-frozen) neurons so the fast Metal LIF path stays armed."""
+        if getattr(self, "_fast_lif_ok", False) and self._fast_vers is not None:
+            idx_map = {"drive": 2, "poisson_p": 5}
+            pos = idx_map.get(field)
+            if pos is not None:
+                v = list(self._fast_vers)
+                v[pos] = getattr(self, field)._version
+                self._fast_vers = tuple(v)
+
     def set_drive(self, idx, mv) -> None:
         """Injected current (mV) of neurons `idx`: scalar, (len(idx),) or (B, len(idx))."""
         if getattr(self, "_input_target", None) is not None:
@@ -755,6 +831,7 @@ class Brain:
         if self.p.surrogate_grad:
             self.drive = self.drive.clone()
         self.drive[:, self._idx(idx)] = value
+        self._drive_non_spk_clean = False
 
     def set_poisson(self, idx, rate_hz) -> None:
         """Force Poisson spikes at rate_hz on neurons `idx`: scalar, (len(idx),) or (B, len(idx))."""
@@ -767,6 +844,17 @@ class Brain:
     def freeze(self, idx) -> None:
         """Neurons `idx` never spike in the LIF (they are simulated as rate units in optic.py)."""
         self.active[self._idx(idx)] = 0.0
+        if self.metal and self.B == 1:
+            act = np.flatnonzero(self.active.cpu().numpy() > 0).astype(np.int32)
+            self._active_np = act
+            self._active_ids = torch.from_numpy(act).to(self.device)
+            # Only stay on active-only path if no steps have run yet (freshly built) and frozen cells are untouched.
+            if self.step_count == 0 and self._fast_lif_ok:
+                self._rebuild_compact_lif()
+                self._fast_vers = self._snapshot_metal_vers()
+            else:
+                self._fast_lif_ok = False
+                self._compact_synced = False
 
     def reset(self, rows=None) -> None:
         """Reset the state of brains `rows` (all if None) to rest."""
@@ -783,6 +871,18 @@ class Brain:
         for acc in self._acc.values():
             acc[sel] = 0.0
         self._rate_np_key = None
+        if self.metal:
+            self._drive_non_spk_clean = True
+            if self.B == 1 and rows is None:
+                for cnt in self._spk_cnts:
+                    cnt.zero_()
+                self._ring_pos = 0
+                self._compact_synced = False
+                self._fast_lif_ok = True
+                self._fast_vers = self._snapshot_metal_vers()
+            elif self.B == 1:
+                self._fast_lif_ok = False
+                self._compact_synced = False
 
     # ------------------------------------------------------------------ dynamics
     def step(self, n_steps: int = 1) -> None:
@@ -935,8 +1035,86 @@ class Brain:
     @torch.no_grad()
     def _step_metal(self, n_steps: int) -> None:
         """The step loop as Metal launches: compacted scatter, Poisson draws, fused update + next-step g pre-decay."""
+        if n_steps <= 0:
+            return
         p = self.p
         flags = (1 if self._poisson_on else 0) | (2 if self._std_on else 0) | (4 if self.record_activity else 0) | (8 if p.adapt_jump > 0 else 0)
+        use_fast = (self.B == 1 and self.cuda_compact and self._fast_lif_ok
+                    and self._fast_vers == self._snapshot_metal_vers())
+        if use_fast and self._compact_csc_ok:
+            D = self.n_delay
+            slots = self._ring_slots
+            r_pos = self._ring_pos
+            if not self._compact_synced:
+                metal.gather_brain_state(self._active_ids, self.v, self.g, self.drive, self.adapt, self.refrac,
+                                         self.poisson_p, self.res, self.std_u_vec, self.rate, self.spike_counts,
+                                         self._c_v, self._c_g, self._c_drive, self._c_adapt, self._c_refrac,
+                                         self._c_poisson, self._c_res, self._c_std_u, self._c_rate, self._c_counts)
+                self._compact_synced = True
+            else:
+                metal.gather_brain_inputs(self._active_ids, self.drive, self.poisson_p, self._c_drive, self._c_poisson)
+            for step_i in range(n_steps):
+                if step_i == 0:
+                    metal.decay_g(self._c_g, self._a_s)
+                w_pos = (r_pos + D) % slots
+                metal.scatter_from_list(self._c_out_ptr, self._c_out_post, self._out_w,
+                                        self._spk_cnts[r_pos], self._spk_idxs[r_pos], self._spk_vals[r_pos],
+                                        self._c_g, 64)
+                if self._poisson_on:
+                    rnd = torch.rand(self.v.shape, generator=self.gen, out=self._rnd_buf)
+                else:
+                    rnd = self.poisson_p
+                step_flags = (flags
+                              | (16 if step_i + 1 < n_steps else 0)
+                              | (64 if step_i + 1 == n_steps else 0)
+                              | (128 if step_i >= n_steps - D else 0))
+                metal.lif_compact_list(self._c_v, self._c_g, self._c_drive, self._c_adapt, self._c_refrac,
+                                       self._c_poisson, rnd, self._c_res, self._c_std_u, self._c_rate, self._c_counts,
+                                       self._active_ids, self._c_spikes, self.spike_buf[self.buf_pos], self._P,
+                                       self._spk_cnts[w_pos], self._spk_idxs[w_pos], self._spk_vals[w_pos],
+                                       self._spk_cnts[r_pos], step_flags)
+                r_pos = (r_pos + 1) % slots
+                self.buf_pos = (self.buf_pos + 1) % D
+                self.t += p.dt
+                self.step_count += 1
+            metal.scatter_brain_state(self._active_ids, self._c_v, self._c_g, self._c_adapt, self._c_refrac,
+                                      self._c_res, self._c_rate, self._c_spikes, self._c_counts,
+                                      self.v, self.g, self.adapt, self.refrac, self.res, self.rate,
+                                      self.spikes, self.spike_counts, self.record_activity)
+            self._ring_pos = r_pos
+            self._fast_vers = self._snapshot_metal_vers()
+            return
+        if use_fast:
+            D = self.n_delay
+            slots = self._ring_slots
+            r_pos = self._ring_pos
+            for step_i in range(n_steps):
+                if step_i == 0:
+                    metal.decay_g(self.g, self._a_s)
+                w_pos = (r_pos + D) % slots
+                metal.scatter_from_list(self._out_ptr, self._out_post, self._out_w,
+                                        self._spk_cnts[r_pos], self._spk_idxs[r_pos], self._spk_vals[r_pos],
+                                        self.g, 64)
+                if self._poisson_on:
+                    rnd = torch.rand(self.v.shape, generator=self.gen, out=self._rnd_buf)
+                else:
+                    rnd = self.poisson_p
+                step_flags = flags | (16 if step_i + 1 < n_steps else 0)
+                metal.lif_active_list(self._active_ids, self.v, self.g, self.drive, self.adapt, self.refrac,
+                                      self.poisson_p, rnd, self.res, self.std_u_vec, self.spikes,
+                                      self.spike_buf[self.buf_pos], self.rate, self.spike_counts, self._P,
+                                      self._spk_cnts[w_pos], self._spk_idxs[w_pos], self._spk_vals[w_pos],
+                                      self._spk_cnts[r_pos], step_flags)
+                r_pos = (r_pos + 1) % slots
+                self.buf_pos = (self.buf_pos + 1) % D
+                self.t += p.dt
+                self.step_count += 1
+            self._ring_pos = r_pos
+            self._fast_vers = self._snapshot_metal_vers()
+            return
+        if self.B == 1:
+            self._fast_lif_ok = False
+            self._compact_synced = False
         for step_i in range(n_steps):
             if step_i == 0:
                 metal.decay_g(self.g, self._a_s)

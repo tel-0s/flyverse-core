@@ -5,6 +5,8 @@ Rays never intersect another row's scene. CUDA capture covers the entire batch.
 """
 from __future__ import annotations
 
+import math
+
 import numpy as np
 import torch
 
@@ -58,6 +60,13 @@ class BatchWorld(World):
         if self._metal:
             self._pattern32 = self._pattern.to(torch.int32).contiguous()
             self._light = torch.cat([self._lp, self._lc, self._amb], dim=1).contiguous()
+        self._nonneg_scene = bool(
+            math.isfinite(self.detail) and self.detail >= 0.0
+            and all(bool(torch.isfinite(t).all() and (t >= 0).all())
+                    for t in (self._refl, self._refl2, self._emit, self._lc, self._amb))
+            and bool(torch.isfinite(self._lp).all())
+        )
+        self._valid_wts_id = None
         self._trace_graphs = {}
         self._packed = True
 
@@ -119,11 +128,24 @@ class BatchWorld(World):
                 else torch.as_tensor(np.ascontiguousarray(dirs_b, dtype=np.float32), dtype=torch.float32, device=device)
             wts_t = wts if (isinstance(wts, torch.Tensor) and wts.device == device and wts.dtype == torch.float32) \
                 else torch.as_tensor(np.ascontiguousarray(wts, dtype=np.float32), dtype=torch.float32, device=device)
-            pose = np.ascontiguousarray(np.concatenate([eye_b, fwd_b, left_b, up_b], axis=1), dtype=np.float32)
-            return metal.trace_retina(torch.from_numpy(pose).to(device), dirs_t.contiguous(), wts_t.contiguous(),
-                                      self._sc, self._sr, self._blo, self._bhi, self._pp, self._pn,
-                                      self._refl, self._refl2, self._emit, self._pattern32, self._pscale, self._light,
-                                      self.stride, True, self.detail)
+            pose = np.array(np.concatenate([eye_b, fwd_b, left_b, up_b], axis=1), dtype=np.float32, copy=True, order="C")
+            pose_t = getattr(self, "_pose_buf", None)
+            if pose_t is None or pose_t.shape != pose.shape or pose_t.device != device:
+                pose_t = torch.empty(pose.shape, dtype=torch.float32, device=device)
+                self._pose_buf = pose_t
+            pose_t.copy_(torch.from_numpy(pose), non_blocking=True)
+            res = metal.trace_retina(pose_t, dirs_t.contiguous(), wts_t.contiguous(),
+                                     self._sc, self._sr, self._blo, self._bhi, self._pp, self._pn,
+                                     self._refl, self._refl2, self._emit, self._pattern32, self._pscale, self._light,
+                                     self.stride, True, self.detail)
+            if self._nonneg_scene and np.isfinite(pose).all():
+                wkey = (id(wts_t), wts_t._version)
+                if self._valid_wts_id != wkey:
+                    if bool(torch.isfinite(wts_t).all() and (wts_t >= 0).all()):
+                        self._valid_wts_id = wkey
+                if self._valid_wts_id == wkey:
+                    res._flyverse_valid_radiance = res._version
+            return res
         dirs_np = dirs_b.detach().cpu().numpy() if isinstance(dirs_b, torch.Tensor) else np.asarray(dirs_b, dtype=np.float32)
         n_col, k, _ = dirs_np.shape
         wts_t = wts if (isinstance(wts, torch.Tensor) and wts.device == device and wts.dtype == torch.float32) \
